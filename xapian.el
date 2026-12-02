@@ -19,10 +19,9 @@
 ;; the identity used by `xapian-add' (replace) and `xapian-delete'.
 ;; The whole plist is stored verbatim and returned under :data.
 ;;
-;; Searches are asynchronous.  Each (database, query) pair maps to one
-;; buffer, named from a hash of the database UUID and the query text.
-;; Re-running the same search returns the existing buffer; pass FORCE to
-;; start over.
+;; Searches are asynchronous.  Each (database, revision, query, filter)
+;; tuple maps to one buffer, named from a hash of all four.  Re-running
+;; the same search returns the existing buffer; pass FORCE to start over.
 
 ;;; Code:
 
@@ -54,8 +53,10 @@
   "The database this buffer's results came from.")
 (defvar-local xapian-query nil
   "The query this buffer's results came from.")
+(defvar-local xapian-filter nil
+  "Class filter terms applied to this buffer's search, or nil.")
 (defvar-local xapian-search-key nil
-  "Hash identifying this buffer's (database, query) pair.")
+  "Hash identifying this buffer's (database, query, filter) tuple.")
 (defvar-local xapian-limit nil
   "Result limit used for this buffer.")
 (defvar-local xapian-results nil
@@ -75,6 +76,15 @@
   "Load the dynamic module if it is not already loaded."
   (unless (fboundp 'xapian-open)
     (module-load (concat xapian-module-file module-file-suffix))))
+
+;;; Serialisation
+
+(defun xapian--serialize (plist)
+  "Serialise PLIST for storage, ignoring `print-length' and `print-level'."
+  (let ((print-length nil)
+        (print-level nil)
+        (print-circle nil))
+    (prin1-to-string plist)))
 
 ;;; Parsing the result stream
 
@@ -180,9 +190,12 @@ The results themselves are in the buffer-local variable `xapian-results'."
 
 ;;; Searching
 
-(defun xapian--search-key (db query)
-  "Hash identifying a search of QUERY against DB."
-  (secure-hash 'sha1 (concat (xapian-uuid db) "\0" query)))
+(defun xapian--search-key (db query filter)
+  "Hash identifying a search of QUERY against DB with FILTER."
+  (secure-hash 'sha1 (format "%s\0%d\0%s\0%S"
+                             (xapian-uuid db)
+                             (xapian-revision db)
+                             query filter)))
 
 (defun xapian--restart (limit)
   "Kick off a fresh search in the current buffer."
@@ -204,7 +217,8 @@ The results themselves are in the buffer-local variable `xapian-results'."
          :sentinel #'xapian--sentinel
          :coding 'binary
          :noquery t
-         :file (xapian--start-search xapian-database xapian-query limit))))
+         :file (xapian--start-search xapian-database xapian-query
+                                     limit xapian-filter))))
 
 (defun xapian-revert-search (&rest _)
   "Re-run this buffer's search from scratch."
@@ -213,23 +227,28 @@ The results themselves are in the buffer-local variable `xapian-results'."
     (xapian--restart (or xapian-limit xapian-default-limit))))
 
 ;;;###autoload
-(defun xapian-search (db query &optional force mode limit)
+(defun xapian-search (db query &optional force mode limit filter)
   "Search DB for QUERY, returning the results buffer.
 
-The buffer is named from a hash of the database's UUID and QUERY, so
-the same search always lands in the same buffer.  If that buffer
+The buffer is named from a hash of the database's UUID, its revision,
+QUERY and FILTER, so the same search always lands in the same buffer,
+and a reindex invalidates stale buffers automatically.  If that buffer
 already exists it is returned unchanged; pass FORCE non-nil to clear it
 and run the search again.
 
 MODE, if given, is the major mode to use for a newly created buffer.
-LIMIT defaults to `xapian-default-limit'."
+LIMIT defaults to `xapian-default-limit'.  FILTER, if given, is a list
+of class symbols or strings; the search is restricted to documents
+carrying a matching boolean term."
   (xapian--ensure-module)
-  (let* ((key (xapian--search-key db query))
+  (let* ((key (xapian--search-key db query filter))
          (name (format "*xapian:%s*" (substring key 0 8))))
     (if (and (not force) (get-buffer name))
         (get-buffer name)
       (let ((buf (get-buffer-create name)))
         (with-current-buffer buf
+          ;; Establish the major mode first: `define-derived-mode'
+          ;; kills buffer-local variables, so the setqs must follow.
           (unless (derived-mode-p 'xapian-results-mode)
             (funcall (or mode #'xapian-results-mode)))
           (setq xapian-query query
@@ -243,9 +262,7 @@ LIMIT defaults to `xapian-default-limit'."
 (defun xapian-close (db)
   "Commit DB and drop our reference to it.
 The underlying handle is released once no Lisp value refers to it."
-  (xapian-flush db)
-  (clrhash (make-hash-table))          ; no-op, keeps the compiler quiet
-  db)
+  (xapian-flush db))
 
 (xapian--ensure-module)
 
