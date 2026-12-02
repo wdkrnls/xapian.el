@@ -14,9 +14,11 @@
 #include <xapian.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <vector>
 #include <unistd.h>
 
 extern "C" {
@@ -81,6 +83,17 @@ emacs_value mkstring(emacs_env *env, const std::string &s)
   return env->make_string(env, s.c_str(), s.size());
 }
 
+/* Coerce a Lisp string or symbol to a std::string.  "" for anything
+   else, including nil. */
+std::string class_name(emacs_env *env, emacs_value v)
+{
+  if (is_nil(env, v))               return std::string();
+  if (is_string(env, v))            return to_std_string(env, v);
+  if (!is_nil(env, call1(env, "symbolp", v)))
+    return to_std_string(env, call1(env, "symbol-name", v));
+  return std::string();
+}
+
 /* Walk a plist looking for KEY.  Returns false if absent. */
 bool plist_get(emacs_env *env, emacs_value plist, const char *key,
                emacs_value *out)
@@ -123,7 +136,8 @@ Db *get_db(emacs_env *env, emacs_value v)
 /* xapian-open                                                         */
 /* ------------------------------------------------------------------ */
 
-emacs_value Fopen(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noexcept
+emacs_value Fopen(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
+                  void *) noexcept
 {
   if (nargs < 1 || !is_string(env, args[0])) {
     signal_error(env, "xapian-open: PATH must be a string");
@@ -139,6 +153,9 @@ emacs_value Fopen(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) no
   } catch (const Xapian::Error &e) {
     signal_error(env, "xapian-open: " + e.get_description());
     return enil(env);
+  } catch (const std::exception &e) {
+    signal_error(env, "xapian-open: " + std::string(e.what()));
+    return enil(env);
   }
 }
 
@@ -146,7 +163,8 @@ emacs_value Fopen(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) no
 /* xapian-add                                                          */
 /* ------------------------------------------------------------------ */
 
-emacs_value Fadd(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noexcept
+emacs_value Fadd(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
+                 void *) noexcept
 {
   if (nargs < 2) {
     signal_error(env, "xapian-add: DB and PLIST required");
@@ -194,10 +212,26 @@ emacs_value Fadd(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noe
       doc.add_value(2, date);            /* sortable */
     }
 
-    if (plist_get(env, plist, ":type", &v) && is_string(env, v)) {
-      std::string type = to_std_string(env, v);
-      doc.add_boolean_term("T" + type);
-      doc.add_value(1, type);            /* facetable */
+    /* :type is one class symbol, or a list of them.  Each becomes a
+       boolean term K<class>, which is what the search filter matches;
+       the first also goes into value slot 1. */
+    if (plist_get(env, plist, ":type", &v) && !is_nil(env, v)) {
+      std::vector<std::string> classes;
+      if (is_string(env, v) || !is_nil(env, call1(env, "symbolp", v))) {
+        classes.push_back(class_name(env, v));
+      } else {
+        emacs_value cur = v;
+        while (!is_nil(env, cur)) {
+          std::string c = class_name(env, call1(env, "car", cur));
+          if (!c.empty())
+            classes.push_back(c);
+          cur = call1(env, "cdr", cur);
+        }
+      }
+      for (const std::string &c : classes)
+        doc.add_boolean_term("K" + c);
+      if (!classes.empty())
+        doc.add_value(1, classes[0]);
     }
 
     if (plist_get(env, plist, ":tags", &v) && !is_nil(env, v)) {
@@ -213,8 +247,14 @@ emacs_value Fadd(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noe
       }
     }
 
-    /* The whole plist, verbatim, so search returns it intact. */
-    emacs_value printed = call1(env, "prin1-to-string", plist);
+    /* The whole plist, verbatim, so search returns it intact.  Prefer
+       the Lisp serializer when available, since it binds print-length
+       and print-level and so cannot truncate a long docstring. */
+    emacs_value ser = sym(env, "xapian--serialize");
+    emacs_value printed =
+      is_nil(env, env->funcall(env, sym(env, "fboundp"), 1, &ser))
+        ? call1(env, "prin1-to-string", plist)
+        : call1(env, "xapian--serialize", plist);
     doc.set_data(to_std_string(env, printed));
 
     doc.add_boolean_term("Q" + id);
@@ -225,6 +265,9 @@ emacs_value Fadd(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noe
   } catch (const Xapian::Error &e) {
     signal_error(env, "xapian-add: " + e.get_description());
     return enil(env);
+  } catch (const std::exception &e) {
+    signal_error(env, "xapian-add: " + std::string(e.what()));
+    return enil(env);
   }
 }
 
@@ -232,7 +275,8 @@ emacs_value Fadd(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noe
 /* xapian-delete / flush / revision / uuid                             */
 /* ------------------------------------------------------------------ */
 
-emacs_value Fdelete(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noexcept
+emacs_value Fdelete(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
+                    void *) noexcept
 {
   if (nargs < 2 || !is_string(env, args[1])) {
     signal_error(env, "xapian-delete: DB and string ID required");
@@ -255,7 +299,8 @@ emacs_value Fdelete(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) 
   }
 }
 
-emacs_value Fflush(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noexcept
+emacs_value Fflush(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
+                   void *) noexcept
 {
   Db *db = (nargs > 0) ? get_db(env, args[0]) : nullptr;
   if (!db) {
@@ -271,7 +316,8 @@ emacs_value Fflush(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) n
   }
 }
 
-emacs_value Frevision(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noexcept
+emacs_value Frevision(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
+                      void *) noexcept
 {
   Db *db = (nargs > 0) ? get_db(env, args[0]) : nullptr;
   if (!db) {
@@ -281,7 +327,8 @@ emacs_value Frevision(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *
   return env->make_integer(env, static_cast<intmax_t>(db->db.get_revision()));
 }
 
-emacs_value Fuuid(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *) noexcept
+emacs_value Fuuid(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
+                  void *) noexcept
 {
   Db *db = (nargs > 0) ? get_db(env, args[0]) : nullptr;
   if (!db) {
@@ -316,6 +363,17 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
   if (limit <= 0)
     limit = 200;
 
+  std::vector<std::string> filter;
+  if (nargs > 3 && !is_nil(env, args[3])) {
+    emacs_value cur = args[3];
+    while (!is_nil(env, cur)) {
+      std::string c = class_name(env, call1(env, "car", cur));
+      if (!c.empty())
+        filter.push_back(c);
+      cur = call1(env, "cdr", cur);
+    }
+  }
+
   /* Take the snapshot on this thread so the search sees the revision
      that existed when the user asked for it. */
   Xapian::Database snapshot = db->db;
@@ -327,7 +385,7 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
   }
 
   int wfd = fds[1];
-  std::thread th([snapshot, query, limit, wfd]() mutable {
+  std::thread th([snapshot, query, limit, filter, wfd]() mutable {
     FILE *out = ::fdopen(wfd, "wb");
     if (!out) {
       ::close(wfd);
@@ -342,9 +400,18 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
       qp.add_prefix("author", "A");
       qp.add_prefix("date",   "D");
       qp.add_prefix("tag",    "X");
-      qp.add_prefix("type",   "T");
 
-      Xapian::Query q = qp.parse_query(query);
+      Xapian::Query q = query.empty()
+                          ? Xapian::Query::MatchAll
+                          : qp.parse_query(query);
+      if (!filter.empty()) {
+        Xapian::Query fq("K" + filter[0]);
+        for (size_t i = 1; i < filter.size(); ++i)
+          fq = Xapian::Query(Xapian::Query::OP_AND, fq,
+                             Xapian::Query("K" + filter[i]));
+        q = Xapian::Query(Xapian::Query::OP_AND, q, fq);
+      }
+
       Xapian::Enquire enq(snapshot);
       enq.set_query(q);
       Xapian::MSet mset = enq.get_mset(0, static_cast<Xapian::doccount>(limit));
@@ -372,7 +439,8 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
 /* ------------------------------------------------------------------ */
 
 void bind(emacs_env *env, const char *name,
-          emacs_value (*fn)(emacs_env *, ptrdiff_t, emacs_value *, void *) noexcept,
+          emacs_value (*fn)(emacs_env *, ptrdiff_t, emacs_value *,
+                            void *) noexcept,
           ptrdiff_t min_args, ptrdiff_t max_args, const char *doc)
 {
   emacs_value f = env->make_function(env, min_args, max_args, fn, doc, nullptr);
@@ -400,7 +468,7 @@ extern "C" int emacs_module_init(struct emacs_runtime *ert)
        "Return DB's current revision number.");
   bind(env, "xapian-uuid", Fuuid, 1, 1,
        "Return DB's stable UUID.");
-  bind(env, "xapian--start-search", Fstart_search, 2, 3,
+  bind(env, "xapian--start-search", Fstart_search, 2, 4,
        "Internal.  Run QUERY against DB, returning a pipe file descriptor.");
 
   emacs_value feat = sym(env, "xapian-module");
