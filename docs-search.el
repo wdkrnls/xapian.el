@@ -9,9 +9,16 @@
 ;; A Xapian-backed index over everything `docs-list-documented-things'
 ;; finds.  Call `docs-search-documented-things' to search it.
 ;;
-;; Records are keyed by a stable id built from the class and the symbol,
-;; so `docs-search-update' refreshes the index in place and
-;; `docs-search-reindex' rebuilds it from scratch.
+;; A query is ordinary Xapian syntax, plus class prefixes that narrow
+;; the search to one kind of thing:
+;;
+;;   call: command: variable: face: property: symbol:
+;;
+;; Every remaining word W is matched both as prose and as any substring
+;; of a symbol name, so `call:map' finds `mapc' and `mapcar', and a
+;; bare `car' reaches `car-safe', `setcar' and `mapcar' too.  Class
+;; prefixes become boolean filters, so they never affect the ranking;
+;; only the prose half of a bare word is stemmed.
 
 ;;; Code:
 
@@ -19,6 +26,7 @@
 (require 'xapian)
 (require 'tabulated-list)
 (require 'seq)
+(require 'subr-x)
 
 (defgroup docs-search nil
   "Search documented Emacs things."
@@ -41,9 +49,20 @@
   '("call" "command" "variable" "face" "property" "symbol")
   "Class prefixes understood by `docs-search-documented-things'.")
 
-(defconst docs-search--prefix-regexp
-  (concat "\\_<\\(" (regexp-opt docs-search--class-prefixes) "\\):[ \t]*")
-  "Matches a class prefix such as `command:' in a query string.")
+(defconst docs-search-fields
+  '((:name "text" :key "body"  :prefix ""  :index text :stem t)
+    (:name "name" :key "title" :prefix "P" :index substring)
+    (:name "title" :key "title" :prefix "S" :index text)
+    (:name "type" :key "type"  :prefix "K" :index exact :query filter))
+  "Field spec for the documentation index.
+
+`text' is the docstring, searched by bare words.  `name' matches any
+substring of a symbol name.  `type' is the boolean filter behind the
+`call:', `command:' and other prefixes in
+`docs-search--class-prefixes'.")
+
+(defvar-local docs-search--query nil
+  "The original query string this results buffer was produced for.")
 
 ;;; Building records
 
@@ -53,9 +72,9 @@
 Each record carries the fields the module understands:
 
   :id     stable identity, used for replacement and deletion
-  :title  the symbol name, indexed with prefix S
+  :title  the symbol name, indexed with prefix S and as name: terms
   :type   a list of class symbols; each becomes a boolean filter term
-  :body   the documentation string, indexed as free text
+  :body   the documentation string, indexed as stemmed free text
 
 plus :group, :symbol and :prop, stored verbatim and used by the
 results buffer to describe the entry at point."
@@ -109,6 +128,7 @@ results buffer to describe the entry at point."
   (when (file-exists-p docs-search-database-directory)
     (delete-directory docs-search-database-directory t))
   (setq docs-search-db (xapian-open docs-search-database-directory t))
+  (xapian-set-fields docs-search-db docs-search-fields)
   (let ((records (docs-search--records)))
     (dolist (record records)
       (xapian-add docs-search-db record))
@@ -118,50 +138,81 @@ results buffer to describe the entry at point."
 
 ;;;###autoload
 (defun docs-search-update ()
-  "Refresh the index from the current state of the obarray.
+  "Refresh the index and drop records whose source has gone away.
 
-Records are keyed by id, so re-adding replaces in place.  Things that
-have vanished from the obarray are not removed; use
-`docs-search-reindex' for a clean rebuild."
+Re-adding a record replaces it in place, so a symbol that has been
+redefined or renamed is updated.  Records whose id is no longer
+produced -- a symbol that has been uninterned, or a docstring that has
+been removed -- are deleted."
   (interactive)
   (let* ((db (docs-search--db))
-         (records (docs-search--records)))
+         (records (docs-search--records))
+         (wanted (mapcar (lambda (r) (plist-get r :id)) records)))
     (dolist (record records)
       (xapian-add db record))
-    (let ((revision (xapian-flush db)))
-      (message "Refreshed %d documented things (revision %d)"
-               (length records) revision))))
+    (xapian-flush db)                   ; ids are the committed state
+    (let ((stale (seq-difference (xapian-ids db) wanted)))
+      (dolist (id stale)
+        (xapian-delete db id))
+      (xapian-flush db)
+      (message "Refreshed %d documented things, pruned %d"
+               (length records) (length stale)))))
 
 (defun docs-search--db ()
-  "Return the search database, building it on first use."
+  "Return the search database, or signal if it has not been built."
   (cond
    (docs-search-db docs-search-db)
    ((file-exists-p docs-search-database-directory)
     (setq docs-search-db (xapian-open docs-search-database-directory t))
-    (when (zerop (xapian-revision docs-search-db))
-      (docs-search-reindex))
     docs-search-db)
    (t
-    (docs-search-reindex)
-    docs-search-db)))
+    (user-error "No docs search index yet; run M-x docs-search-reindex"))))
 
 ;;; Query parsing
 
-(defun docs-search--parse-query (query)
-  "Split QUERY into a free-text part and a list of class filters.
+(defun docs-search--expand-bare-words (text)
+  "Wrap every bare word W in TEXT as (name:W OR W).
 
-Returns (TEXT CLASSES).  CLASSES is the list of class symbols named by
-`class:' prefixes found anywhere in QUERY; TEXT is QUERY with those
-prefixes removed."
-  (let (classes)
+A word already carrying a field prefix, and the boolean operators, are
+left alone."
+  (let ((edits '())
+        (result text))
     (with-temp-buffer
-      (insert query)
+      (insert text)
       (goto-char (point-min))
-      (while (re-search-forward docs-search--prefix-regexp nil t)
-        (push (intern (match-string 1)) classes)
-        (replace-match ""))
-      (list (string-trim (buffer-string))
-            (delete-dups (nreverse classes))))))
+      (while (re-search-forward "\\_<[[:alnum:]_]+\\(?:-[[:alnum:]_]+\\)*\\_>" nil t)
+        (let ((word (match-string 0))
+              (beg (match-beginning 0))
+              (end (match-end 0)))
+          (unless (or (member word '("AND" "OR" "NOT" "XOR"))
+                      (eq (char-after end) ?:)
+                      (eq (char-before beg) ?:))
+            (push (list beg end (format "(name:%s OR %s)" word word)) edits)))))
+    ;; Apply from the end so earlier positions stay valid.
+    (dolist (edit (sort edits (lambda (a b) (> (car a) (car b)))))
+      (setq result (concat (substring result 0 (nth 0 edit))
+                           (nth 2 edit)
+                           (substring result (nth 1 edit)))))
+    result))
+
+(defun docs-search--parse-query (query)
+  "Turn QUERY into a Xapian query string.
+
+A word written CLASS: restricts the search to CLASS, one of
+`docs-search--class-prefixes'; it becomes a `type:' boolean filter.
+Every other bare word W becomes (name:W OR W), so W matches any
+substring of a symbol name as well as the documentation text."
+  (let ((text (docs-search--expand-bare-words query)))
+    (with-temp-buffer
+      (insert text)
+      (goto-char (point-min))
+      (while (re-search-forward
+              (concat "\\_<\\(" (regexp-opt docs-search--class-prefixes)
+                      "\\):")
+              nil t)
+        (let ((class (match-string 1)))
+          (replace-match (concat "type:" class " ") t t)))
+      (string-trim (buffer-string)))))
 
 ;;; Searching
 
@@ -179,11 +230,13 @@ the following class prefixes narrow the search to one kind of thing:
   property:  symbol properties
   symbol:    anything that is a symbol, i.e. everything but properties
 
-For example,
+Every word is matched both in prose and as any substring of a name, so
+`call:map' finds `mapc' and `mapcar', and `car' reaches `car-safe' and
+`setcar'.  For example,
 
   command:describe precedence
 
-returns commands whose documentation mentions both \"describe\" and
+returns commands whose documentation mentions \"describe\" or
 \"precedence\", among them `describe-bindings'.
 
 Results are collected asynchronously into a buffer named from the
@@ -192,19 +245,14 @@ Press \\[xapian-revert-search] to run it again, or
 \\[docs-search-describe-thing] to describe the entry at point."
   (interactive "sSearch documentation: ")
   (let* ((db (docs-search--db))
-         (parsed (docs-search--parse-query query))
-         (text (car parsed))
-         (classes (cadr parsed))
+         (text (docs-search--parse-query query))
          (buffer (xapian-search db text nil #'docs-search-results-mode
-                                docs-search-default-limit classes)))
+                                docs-search-default-limit)))
     (with-current-buffer buffer
       (setq-local docs-search--query query))
     (pop-to-buffer buffer)))
 
 ;;; Results buffer
-
-(defvar-local docs-search--query nil
-  "The original query string this results buffer was produced for.")
 
 (defun docs-search--summary (body)
   "Return the first line of BODY, trimmed and truncated for display."

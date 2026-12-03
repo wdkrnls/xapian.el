@@ -11,6 +11,8 @@
 ;;; Code:
 
 (require 'xapian)
+(require 'seq)
+(require 'subr-x)
 (require 'tabulated-list)
 
 (defcustom xapian-example-directory
@@ -20,6 +22,23 @@
 
 (defvar xapian-example-db nil
   "Handle for the example Xapian database.")
+
+(defconst xapian-example-fields
+  '((:name "text"   :key "body"   :prefix ""  :index text :stem t)
+    (:name "title"  :key "title"  :prefix "S" :index text)
+    (:name "name"   :key "title"  :prefix "P" :index substring)
+    (:name "author" :key "author" :prefix "A" :index text)
+    (:name "date"   :key "date"   :prefix "D" :index exact :slot 2)
+    (:name "tag"    :key "tags"   :prefix "X" :index text)
+    (:name "type"   :key "type"   :prefix "K" :index exact
+                    :query filter :slot 1))
+  "Field spec for the example database.
+
+The example's plists use :body and :tags, so those fields carry an
+explicit :key.  The `name' field indexes the title as substrings, so
+`name:map' finds `mapcar' and `name:car' finds both `car' and
+`mapcar'.  `type' is a filter, so `type:function' narrows the result
+set rather than contributing to the ranking.")
 
 (defvar xapian-example-data
   '((:id "car"
@@ -126,6 +145,7 @@ With FORCE, wipe any existing database first."
   (when (and force (file-exists-p xapian-example-directory))
     (delete-directory xapian-example-directory t))
   (setq xapian-example-db (xapian-open xapian-example-directory t))
+  (xapian-set-fields xapian-example-db xapian-example-fields)
   (dolist (record xapian-example-data)
     (xapian-add xapian-example-db record))
   (message "Indexed %d records, revision %d"
@@ -210,14 +230,13 @@ With FORCE, wipe any existing database first."
   (pop-to-buffer (xapian-search xapian-example-db query nil
                                 #'xapian-example-results-mode)))
 
-(defun xapian-example-search-sync (query &optional limit filter)
+(defun xapian-example-search-sync (query &optional limit sort)
   "Search QUERY synchronously and return the result plists.
-LIMIT bounds the number of results.  FILTER, if given, is a list of
-class names the results must carry.  Only useful from batch code and
-tests."
+LIMIT bounds the number of results; SORT is a sort spec.  Only useful
+from batch code and tests."
   (unless xapian-example-db (xapian-example-index))
   (let ((buf (xapian-search xapian-example-db query t
-                            #'xapian-example-results-mode limit filter)))
+                            #'xapian-example-results-mode limit sort)))
     (with-current-buffer buf
       (while (and xapian--process
                   (process-live-p xapian--process)

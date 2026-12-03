@@ -1,27 +1,41 @@
 ;;; xapian.el --- generic Xapian indexes for Emacs data  -*- lexical-binding: t; -*-
 
-;; Version: 0.1
+;; Version: 0.2
 ;; Package-Requires: ((emacs "31.1"))
 ;; Keywords: data, search, hypermedia
 
 ;;; Commentary:
 
-;; A deliberately small, SQLite-flavoured interface to Xapian.
+;; A small, SQLite-flavoured interface to Xapian.
 ;;
 ;;   (setq db (xapian-open "~/.cache/my-index" t))
-;;   (xapian-add db '(:id "foo" :title "Foo" :tags ("demo")
-;;                    :type "note" :date "2026-11-30"
-;;                    :body "The quick brown fox."))
+;;   (xapian-set-fields db
+;;                      '((:name "text" :prefix ""  :index text :stem t)
+;;                        (:name "name" :prefix "P" :index substring)))
+;;   (xapian-add db '(:id "foo" :name "foo" :text "The quick brown fox."))
 ;;   (xapian-flush db)
 ;;   (pop-to-buffer (xapian-search db "brown fox"))
+;;
+;; A field spec says how each plist key is indexed and queried:
+;;
+;;   :name     the prefix the user types in a query
+;;   :key      the plist key to read (defaults to :name)
+;;   :prefix   the Xapian term prefix; "" means unprefixed text
+;;   :index    exact | text | substring
+;;   :query    content (a weighted term) | filter (ANDed boolean term)
+;;   :stem     stem this field, and pre-stem matching query terms
+;;   :slot     also store the value in this value slot, for sorting
+;;
+;; The spec is stored in the database's metadata, so it travels with
+;; the file.  `xapian-open' reads it back; `xapian-set-fields' writes
+;; it.  Changing the spec invalidates the index, so reindex afterwards.
 ;;
 ;; Records are plists.  The only required key is :id, which doubles as
 ;; the identity used by `xapian-add' (replace) and `xapian-delete'.
 ;; The whole plist is stored verbatim and returned under :data.
 ;;
-;; Searches are asynchronous.  Each (database, revision, query, filter)
-;; tuple maps to one buffer, named from a hash of all four.  Re-running
-;; the same search returns the existing buffer; pass FORCE to start over.
+;; Searches are asynchronous.  Each (database, revision, query, sort)
+;; tuple maps to one buffer, named from a hash of all four.
 
 ;;; Code:
 
@@ -49,14 +63,29 @@
   "Hook run in a results buffer once a search has finished."
   :type 'hook)
 
+(defconst xapian-default-stemmer "english"
+  "Stemmer used when a database does not name one.")
+
+(defconst xapian-default-fields
+  '((:name "text"   :prefix ""  :index text      :stem t)
+    (:name "title"  :prefix "S" :index text)
+    (:name "name"   :prefix "P" :index substring)
+    (:name "author" :prefix "A" :index text)
+    (:name "date"   :prefix "D" :index exact :slot 2)
+    (:name "tag"    :prefix "X" :index text)
+    (:name "type"   :prefix "K" :index exact :query filter :slot 1))
+  "Field spec used for a database that has none of its own.
+
+`text' is the unprefixed free-text field, queried with bare words.")
+
 (defvar-local xapian-database nil
   "The database this buffer's results came from.")
 (defvar-local xapian-query nil
   "The query this buffer's results came from.")
-(defvar-local xapian-filter nil
-  "Class filter terms applied to this buffer's search, or nil.")
+(defvar-local xapian-sort nil
+  "The sort spec this buffer's results were ordered by, or nil.")
 (defvar-local xapian-search-key nil
-  "Hash identifying this buffer's (database, query, filter) tuple.")
+  "Hash identifying this buffer's (database, query, sort) tuple.")
 (defvar-local xapian-limit nil
   "Result limit used for this buffer.")
 (defvar-local xapian-results nil
@@ -64,10 +93,10 @@
 (defvar-local xapian-results-render-function #'xapian-default-render
   "Function of no arguments that fills the results buffer.")
 
+(defvar-local xapian--process nil
+  "Connection carrying this buffer's results.")
 (defvar-local xapian--socket nil
   "Unix socket path used by this buffer's current search.")
-
-(defvar-local xapian--process nil)
 (defvar-local xapian--raw "")
 (defvar-local xapian--needed nil)
 (defvar-local xapian--pending-score nil)
@@ -77,7 +106,7 @@
 
 (defun xapian--ensure-module ()
   "Load the dynamic module if it is not already loaded."
-  (unless (fboundp 'xapian-open)
+  (unless (fboundp 'xapian--open)
     (module-load (concat xapian-module-file module-file-suffix))))
 
 ;;; Serialisation
@@ -88,6 +117,54 @@
         (print-level nil)
         (print-circle nil))
     (prin1-to-string plist)))
+
+;;; Fields
+
+(defconst xapian--fields-key "xapian.fields")
+(defconst xapian--stemmer-key "xapian.stemmer")
+
+;;;###autoload
+(defun xapian-open (path &optional create)
+  "Open the Xapian database at PATH, creating it if CREATE is non-nil.
+
+The database's field spec and stemmer are read from its metadata; a
+database that has none gets `xapian-default-fields'.  Change them with
+`xapian-set-fields'."
+  (xapian--ensure-module)
+  (let* ((handle (xapian--open path create))
+         (spec (xapian-metadata handle xapian--fields-key))
+         (stem (or (xapian-metadata handle xapian--stemmer-key)
+                   xapian-default-stemmer))
+         (fields (if spec
+                     (car (read-from-string spec))
+                   xapian-default-fields)))
+    (xapian--set-fields handle fields stem)
+    (unless spec
+      (xapian-set-fields handle xapian-default-fields stem))
+    handle))
+
+;;;###autoload
+(defun xapian-set-fields (db fields &optional stemmer)
+  "Declare DB's field spec and stemmer, and remember them in the database.
+
+FIELDS is a list of field plists; see the Commentary.  Changing the
+spec changes which terms documents carry, so existing documents become
+stale: reindex after calling this."
+  (xapian-set-metadata db xapian--fields-key (xapian--serialize fields))
+  (xapian-set-metadata db xapian--stemmer-key
+                       (or stemmer xapian-default-stemmer))
+  (xapian--set-fields db fields (or stemmer xapian-default-stemmer))
+  (xapian-flush db)
+  fields)
+
+(defun xapian-fields (db)
+  "Return DB's field spec."
+  (let ((spec (xapian-metadata db xapian--fields-key)))
+    (if spec (car (read-from-string spec)) xapian-default-fields)))
+
+(defun xapian-stemmer (db)
+  "Return DB's stemmer name."
+  (or (xapian-metadata db xapian--stemmer-key) xapian-default-stemmer))
 
 ;;; Parsing the result stream
 
@@ -193,14 +270,44 @@ The results themselves are in the buffer-local variable `xapian-results'."
   (setq-local xapian-results-render-function #'xapian-default-render)
   (setq-local revert-buffer-function #'xapian-revert-search))
 
+;;; Sorting
+
+(defun xapian--sort-args (sort)
+  "Turn SORT into (MODE SLOT REVERSE) for the module.
+
+SORT is one of:
+
+  nil                  order by relevance, the default
+  SLOT                 an integer value slot; sort by it, ascending
+  (SLOT . REVERSE)     a cons; REVERSE non-nil sorts descending
+  (:slot SLOT ...)     a plist, additionally understanding
+                       :reverse and :relevance (value, then relevance)
+
+Value slots are populated by the :slot key of a field spec.  Records
+with no value in the slot sort as the empty string, so they cluster at
+one end rather than scattering."
+  (cond
+   ((null sort) (list "relevance" -1 nil))
+   ((integerp sort) (list "value" sort nil))
+   ((and (consp sort) (integerp (car sort)))
+    (list "value" (car sort) (cdr sort)))
+   ((listp sort)
+    (let ((slot (plist-get sort :slot))
+          (reverse (plist-get sort :reverse))
+          (relevance (plist-get sort :relevance)))
+      (unless (integerp slot)
+        (error "Xapian sort spec needs an integer :slot: %S" sort))
+      (list (if relevance "value_then_relevance" "value") slot reverse)))
+   (t (error "Invalid Xapian sort spec: %S" sort))))
+
 ;;; Searching
 
-(defun xapian--search-key (db query filter)
-  "Hash identifying a search of QUERY against DB with FILTER."
+(defun xapian--search-key (db query sort)
+  "Hash identifying a search of QUERY against DB with SORT."
   (secure-hash 'sha1 (format "%s\0%d\0%s\0%S"
                              (xapian-uuid db)
                              (xapian-revision db)
-                             query filter)))
+                             query sort)))
 
 (defun xapian--restart (limit)
   "Kick off a fresh search in the current buffer."
@@ -219,12 +326,11 @@ The results themselves are in the buffer-local variable `xapian-results'."
   (let ((sock (concat (file-name-as-directory temporary-file-directory)
                       (format "xapian-%d-%s.sock"
                               (emacs-pid)
-                              (substring xapian-search-key 0 8)))))
+                              (substring xapian-search-key 0 8))))
+        (sort-args (xapian--sort-args xapian-sort)))
     (setq xapian--socket sock)
-    ;; The module binds and listens synchronously, so connecting here
-    ;; cannot race with it.
-    (xapian--start-search xapian-database xapian-query limit
-                          xapian-filter sock)
+    (xapian--start-search xapian-database xapian-query limit sock
+                          (nth 0 sort-args) (nth 1 sort-args) (nth 2 sort-args))
     (setq xapian--process
           (make-network-process
            :name (format "xapian-%s" (substring xapian-search-key 0 8))
@@ -243,21 +349,22 @@ The results themselves are in the buffer-local variable `xapian-results'."
     (xapian--restart (or xapian-limit xapian-default-limit))))
 
 ;;;###autoload
-(defun xapian-search (db query &optional force mode limit filter)
+(defun xapian-search (db query &optional force mode limit sort)
   "Search DB for QUERY, returning the results buffer.
 
-The buffer is named from a hash of the database's UUID, its revision,
-QUERY and FILTER, so the same search always lands in the same buffer,
-and a reindex invalidates stale buffers automatically.  If that buffer
+QUERY is a Xapian query string; DB's field spec decides which prefixes
+it understands.  The buffer is named from a hash of the database's
+UUID, its revision, QUERY and SORT, so the same search always lands in
+the same buffer and a reindex invalidates stale ones.  If that buffer
 already exists it is returned unchanged; pass FORCE non-nil to clear it
 and run the search again.
 
 MODE, if given, is the major mode to use for a newly created buffer.
-LIMIT defaults to `xapian-default-limit'.  FILTER, if given, is a list
-of class symbols or strings; the search is restricted to documents
-carrying a matching boolean term."
+LIMIT defaults to `xapian-default-limit'.  SORT is a sort spec; see
+`xapian--sort-args'.  It needs a value slot, which a field declares
+with :slot."
   (xapian--ensure-module)
-  (let* ((key (xapian--search-key db query filter))
+  (let* ((key (xapian--search-key db query sort))
          (name (format "*xapian:%s*" (substring key 0 8))))
     (if (and (not force) (get-buffer name))
         (get-buffer name)
@@ -269,7 +376,7 @@ carrying a matching boolean term."
             (funcall (or mode #'xapian-results-mode)))
           (setq xapian-query query
                 xapian-database db
-                xapian-filter filter
+                xapian-sort sort
                 xapian-search-key key)
           (xapian--restart (or limit xapian-default-limit)))
         buf))))
