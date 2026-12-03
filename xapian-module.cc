@@ -521,7 +521,6 @@ emacs_value Fset_metadata(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
   }
 }
 
-/* Every committed record id, sorted, by walking the Q postings. */
 emacs_value Fids(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
                  void *) noexcept
 {
@@ -532,17 +531,11 @@ emacs_value Fids(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
   }
   try {
     std::vector<std::string> ids;
-    for (Xapian::PostingIterator it = db->db.postlist_begin("Q");
-         it != db->db.postlist_end("Q"); ++it) {
-      Xapian::Document doc = db->db.get_document(*it);
-      for (Xapian::TermIterator t = doc.termlist_begin();
-           t != doc.termlist_end(); ++t) {
-        const std::string term = *t;
-        if (!term.empty() && term[0] == 'Q') {
-          ids.push_back(term.substr(1));
-          break;
-        }
-      }
+    for (Xapian::TermIterator t = db->db.allterms_begin("Q");
+         t != db->db.allterms_end("Q"); ++t) {
+      const std::string term = *t;          /* "Qcall:car" */
+      if (term.size() > 1)
+        ids.push_back(term.substr(1));
     }
     std::sort(ids.begin(), ids.end());
     emacs_value list = enil(env);

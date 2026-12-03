@@ -133,15 +133,32 @@
       t)
  t)
 
-;;; Incremental update prunes what has gone away.
+;;; Incremental update prunes a stale record and keeps live ones.
 
-(let ((before (xapian-ids docs-search-db)))
+(xapian-add docs-search-db
+            '(:id "bogus:record" :title "bogus" :type '(call symbol)
+              :body "A record with no corresponding documented thing."))
+(xapian-flush docs-search-db)
+
+(docs-search-check--expect
+ "bogus record is in the index before the update"
+ (and (member "bogus:record" (xapian-ids docs-search-db)) t)
+ t)
+
+(let* ((before (xapian-ids docs-search-db))
+       (wanted (cl-remove "bogus:record" before :test #'equal)))
   (docs-search-update)
   (docs-search-check--expect
-   "update keeps the index stable"
-   (equal (sort (copy-sequence before) #'string<)
-          (sort (copy-sequence (xapian-ids docs-search-db)) #'string<))
-   t))
+   "update prunes a record with no source"
+   (member "bogus:record" (xapian-ids docs-search-db))
+   nil)
+  (let ((after (xapian-ids docs-search-db))
+        (seen (make-hash-table :test #'equal)))
+    (dolist (id after) (puthash id t seen))
+    (docs-search-check--expect
+     "update keeps the records it still finds"
+     (cl-every (lambda (id) (gethash id seen)) wanted)
+     t)))
 
-(when docs-search-check--failed
+(when (and noninteractive docs-search-check--failed)
   (kill-emacs 1))
