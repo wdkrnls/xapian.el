@@ -20,6 +20,10 @@
 #include <thread>
 #include <vector>
 #include <unistd.h>
+#include <chrono>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 extern "C" {
 int plugin_is_GPL_compatible = 1;
@@ -374,21 +378,40 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
     }
   }
 
-  /* Take the snapshot on this thread so the search sees the revision
-     that existed when the user asked for it. */
-  Xapian::Database snapshot = db->db;
+  if (nargs < 5 || !is_string(env, args[4])) {
+    signal_error(env, "xapian--start-search: socket path required");
+    return enil(env);
+  }
+  std::string sock = to_std_string(env, args[4]);
 
-  int fds[2];
-  if (::pipe(fds) != 0) {
-    signal_error(env, "xapian--start-search: pipe() failed");
+  /* Bind and listen here, on the main thread, so the socket is ready
+     before Lisp connects. */
+  int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (lfd < 0) {
+    signal_error(env, "xapian--start-search: socket() failed");
+    return enil(env);
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1);
+  ::unlink(sock.c_str());
+  if (::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+      ::listen(lfd, 1) != 0) {
+    ::close(lfd);
+    signal_error(env, "xapian--start-search: bind/listen failed");
     return enil(env);
   }
 
-  int wfd = fds[1];
-  std::thread th([snapshot, query, limit, filter, wfd]() mutable {
-    FILE *out = ::fdopen(wfd, "wb");
+  Xapian::Database snapshot = db->db;
+
+  std::thread th([snapshot, query, limit, filter, lfd]() mutable {
+    int fd = ::accept(lfd, nullptr, nullptr);
+    ::close(lfd);
+    if (fd < 0)
+      return;
+    FILE *out = ::fdopen(fd, "wb");
     if (!out) {
-      ::close(wfd);
+      ::close(fd);
       return;
     }
     try {
@@ -431,7 +454,7 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
   });
   th.detach();
 
-  return env->make_integer(env, fds[0]);
+  return et(env);
 }
 
 /* ------------------------------------------------------------------ */
@@ -468,8 +491,8 @@ extern "C" int emacs_module_init(struct emacs_runtime *ert)
        "Return DB's current revision number.");
   bind(env, "xapian-uuid", Fuuid, 1, 1,
        "Return DB's stable UUID.");
-  bind(env, "xapian--start-search", Fstart_search, 2, 4,
-       "Internal.  Run QUERY against DB, returning a pipe file descriptor.");
+  bind(env, "xapian--start-search", Fstart_search, 2, 5,
+       "Internal.  Run QUERY against DB, writing results to SOCKET.");
 
   emacs_value feat = sym(env, "xapian-module");
   env->funcall(env, sym(env, "provide"), 1, &feat);

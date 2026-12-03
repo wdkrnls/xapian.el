@@ -64,6 +64,9 @@
 (defvar-local xapian-results-render-function #'xapian-default-render
   "Function of no arguments that fills the results buffer.")
 
+(defvar-local xapian--socket nil
+  "Unix socket path used by this buffer's current search.")
+
 (defvar-local xapian--process nil)
 (defvar-local xapian--raw "")
 (defvar-local xapian--needed nil)
@@ -135,13 +138,15 @@
       (xapian--parse))))
 
 (defun xapian--sentinel (proc _event)
-  "Sentinel that finalises the buffer when the search pipe closes."
+  "Sentinel that finalises the buffer when the search socket closes."
   (when (buffer-live-p (process-buffer proc))
     (with-current-buffer (process-buffer proc)
       (unless xapian--done
         (xapian--parse)
         (unless xapian--done
-          (xapian--finish))))))
+          (xapian--finish)))
+      (when (and xapian--socket (file-exists-p xapian--socket))
+        (ignore-errors (delete-file xapian--socket))))))
 
 (defun xapian--render ()
   "Redraw the results buffer."
@@ -201,6 +206,8 @@ The results themselves are in the buffer-local variable `xapian-results'."
   "Kick off a fresh search in the current buffer."
   (when (process-live-p xapian--process)
     (delete-process xapian--process))
+  (when (and xapian--socket (file-exists-p xapian--socket))
+    (ignore-errors (delete-file xapian--socket)))
   (let ((inhibit-read-only t))
     (erase-buffer))
   (setq xapian-results nil
@@ -209,16 +216,25 @@ The results themselves are in the buffer-local variable `xapian-results'."
         xapian--pending-score nil
         xapian--done nil
         xapian-limit limit)
-  (setq xapian--process
-        (make-pipe-process
-         :name (format "xapian-%s" (substring xapian-search-key 0 8))
-         :buffer (current-buffer)
-         :filter #'xapian--filter
-         :sentinel #'xapian--sentinel
-         :coding 'binary
-         :noquery t
-         :file (xapian--start-search xapian-database xapian-query
-                                     limit xapian-filter))))
+  (let ((sock (concat (file-name-as-directory temporary-file-directory)
+                      (format "xapian-%d-%s.sock"
+                              (emacs-pid)
+                              (substring xapian-search-key 0 8)))))
+    (setq xapian--socket sock)
+    ;; The module binds and listens synchronously, so connecting here
+    ;; cannot race with it.
+    (xapian--start-search xapian-database xapian-query limit
+                          xapian-filter sock)
+    (setq xapian--process
+          (make-network-process
+           :name (format "xapian-%s" (substring xapian-search-key 0 8))
+           :family 'local
+           :service sock
+           :buffer (current-buffer)
+           :filter #'xapian--filter
+           :sentinel #'xapian--sentinel
+           :coding 'binary
+           :noquery t))))
 
 (defun xapian-revert-search (&rest _)
   "Re-run this buffer's search from scratch."

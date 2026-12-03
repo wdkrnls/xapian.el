@@ -208,7 +208,9 @@ Only useful from batch code and tests."
   (let ((buf (xapian-search xapian-example-db query t
                             #'xapian-example-results-mode limit)))
     (with-current-buffer buf
-      (while (and xapian--process (process-live-p xapian--process))
+      (while (and xapian--process
+                  (process-live-p xapian--process)
+                  (not xapian--done))
         (accept-process-output xapian--process 0.1))
       xapian-results)))
 
