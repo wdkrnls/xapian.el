@@ -7,8 +7,16 @@
  *   (:name "type" :prefix "K"  :index exact :query filter)
  *
  * :index is exact | text | substring; :query is content | filter.
- * :key (default: :name) is the plist key; :stem stems the field and
- * pre-stems matching query terms; :slot puts the value in a value slot.
+ * :key (default: :name) is the plist key; :slot puts the value in a
+ * value slot, for sorting.
+ *
+ * A field with :index text is registered as a content prefix and is
+ * stemmed, which is what prose needs.  A field with :index exact or
+ * substring, or :query filter, is registered as a boolean prefix: it
+ * matches whole terms and is never stemmed, which is what identifiers
+ * and values need.  (Xapian's query parser stems prefixed content
+ * terms but the term generator does not stem prefixed terms, so a
+ * substring field would never match if registered as content.)
  *
  * Results stream to Lisp over a Unix domain socket.  Wire format per
  * record:
@@ -18,7 +26,7 @@
  * terminated by "END", or "ERROR\t<description>".
  *
  * Set XAPIAN_DEBUG in the environment for a stderr trace of the field
- * spec, the prepared and parsed query, and the match count.
+ * spec, the parsed query, and the match count.
  */
 
 #include <emacs-module.h>
@@ -218,66 +226,14 @@ void index_value(Xapian::Document &doc, Xapian::TermGenerator &tg,
     break;
   case IndexMode::Text:
   default:
-    /* STEM_SOME is what the query parser assumes: it stems terms with
-       no prefix and leaves prefixed terms (identifiers) alone.  STEM_ALL
-       here would store a different term than the parser searches for,
-       so unprefixed text would stop matching. */
+    /* STEM_SOME is what the query parser assumes for content terms: it
+       stems unprefixed words and leaves prefixed terms alone at index
+       time.  The query side stems prefixed content terms too, so the
+       two meet on the stemmed form. */
     tg.set_stemming_strategy(Xapian::TermGenerator::STEM_SOME);
     tg.index_text(s, 1, f.prefix);
     break;
   }
-}
-
-/* Rewrite "name:word" to "name:stem(word)" for fields with :stem, so a
-   stemmed prefixed field matches inflections.  Xapian's parser will not
-   do this itself: STEM_SOME skips prefixed terms and STEM_ALL would
-   stem the fields that must stay exact.
-
-   Note: with the index side also on STEM_SOME, a *prefixed* field is
-   never stemmed at index time, so :stem only has an effect on the
-   unprefixed field.  A prefixed field that needs stemming has to be
-   pre-stemmed in C++ and indexed under the prefix with STEM_NONE. */
-std::string prestem_query(const std::string &q, const std::vector<Field> &fields,
-                          const Xapian::Stem &stem)
-{
-  std::string out;
-  size_t i = 0, n = q.size();
-  while (i < n) {
-    bool hit = false;
-    for (const Field &f : fields) {
-      if (!f.stem || f.name.empty())
-        continue;
-      size_t fl = f.name.size();
-      if (i + fl + 1 > n || q.compare(i, fl, f.name) != 0 || q[i + fl] != ':')
-        continue;
-      if (i > 0) {
-        unsigned char p = static_cast<unsigned char>(q[i - 1]);
-        if (std::isalnum(p) || p == '_' || p == '-')
-          continue;
-      }
-      size_t j = i + fl + 1, start = j;
-      while (j < n) {
-        unsigned char c = static_cast<unsigned char>(q[j]);
-        if (std::isalnum(c) || c == '_' || c == '-' || c == '\'')
-          ++j;
-        else
-          break;
-      }
-      if (j == start)
-        continue;
-      std::string word = q.substr(start, j - start), s;
-      try { s = stem(word); } catch (...) { s = word; }
-      out += f.name;
-      out += ':';
-      out += s;
-      i = j;
-      hit = true;
-      break;
-    }
-    if (!hit)
-      out += q[i++];
-  }
-  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -679,20 +635,21 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
       for (const Field &f : fields) {
         if (f.name.empty() || f.prefix.empty())
           continue;
-        if (f.query == QueryMode::Filter)
+        /* A boolean prefix matches whole terms and is never stemmed,
+           which is what substring and exact fields need.  A content
+           prefix is stemmed, which is what free text needs. */
+        if (f.query == QueryMode::Filter || f.index != IndexMode::Text)
           qp.add_boolean_prefix(f.name, f.prefix);
         else
           qp.add_prefix(f.name, f.prefix);
       }
 
-      std::string prepared = prestem_query(query, fields, stem);
-      Xapian::Query q = prepared.empty()
-                          ? Xapian::Query::MatchAll
-                          : qp.parse_query(prepared);
+      Xapian::Query q = query.empty() ? Xapian::Query::MatchAll
+                                      : qp.parse_query(query);
 
       if (debug_enabled())
-        ::fprintf(stderr, "xapian: query='%s' prepared='%s' parsed=%s sort=%s/%ld/%d\n",
-                  query.c_str(), prepared.c_str(), q.get_description().c_str(),
+        ::fprintf(stderr, "xapian: query='%s' parsed=%s sort=%s/%ld/%d\n",
+                  query.c_str(), q.get_description().c_str(),
                   sort_mode.c_str(), (long)sort_slot, (int)sort_reverse);
 
       Xapian::Enquire enq(snapshot);

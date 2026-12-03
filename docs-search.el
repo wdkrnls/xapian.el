@@ -19,10 +19,15 @@
 ;; bare `car' reaches `car-safe', `setcar' and `mapcar' too.  Class
 ;; prefixes become boolean filters, so they never affect the ranking;
 ;; only the prose half of a bare word is stemmed.
+;;
+;; This file is self-contained: the three helpers it needs from the
+;; docs library -- `docs-list-documented-things', `docs--describe' and
+;; `docs--emacs-class-titles' -- are vendored below, so no separate
+;; docs package has to be installed.  If you do load the real docs.el
+;; alongside this file, the later definition of those names wins.
 
 ;;; Code:
 
-(require 'docs)
 (require 'xapian)
 (require 'tabulated-list)
 (require 'seq)
@@ -48,6 +53,55 @@
 (defconst docs-search--class-prefixes
   '("call" "command" "variable" "face" "property" "symbol")
   "Class prefixes understood by `docs-search-documented-things'.")
+
+;;; Vendored helpers
+;;
+;; These three are normally supplied by docs.el.  They are copied here
+;; so that docs-search.el works on its own.
+
+(defconst docs--emacs-class-titles
+  '((call . "Calls") (command . "Commands") (variable . "Variables")
+    (face . "Faces") (property . "Properties") (symbol . "Symbols"))
+  "Completion group titles, by concept class.")
+
+(defun docs-list-documented-things ()
+  "Collect all documented functions, variables, faces, and symbol properties.
+Returns a plist: :functions, :variables, :faces, :properties
+\(each property entry is a (SYMBOL . PROPERTY) cons)."
+  (let ((debug-on-error nil)            ; don't let the debugger re-enter
+        funcs vars faces props)
+    (mapatoms
+     (lambda (sym)
+       (when (ignore-errors (documentation sym 'function)) (push sym funcs))
+       (when (ignore-errors (documentation sym 'variable)) (push sym vars))
+       ;; Only probe the properties that actually carry docstrings.
+       (dolist (prop '(variable-documentation
+                       function-documentation
+                       face-documentation
+                       widget-documentation))
+         (when (get sym prop)
+           (push (cons sym prop) props)))))
+    (mapc (lambda (f) (when (face-documentation f) (push f faces)))
+          (face-list))
+    (list :functions  (nreverse funcs)
+          :variables  (nreverse vars)
+          :faces      (nreverse faces)
+          :properties (nreverse props))))
+
+(defun docs--describe (group sym prop)
+  "Describe SYM according to GROUP (a symbol); PROP is used for properties."
+  (pcase group
+    ('function (describe-function sym))
+    ('variable (describe-variable sym))
+    ('face     (describe-face sym))
+    ('property
+     (with-help-window (help-buffer)
+       (princ (format "%s's %s property:\n\n%s\n"
+                      sym prop
+                      (or (documentation-property sym prop)
+                          "Not documented.")))))))
+
+;;; Field spec
 
 (defconst docs-search-fields
   '((:name "text" :key "body"  :prefix ""  :index text :stem t)
@@ -182,11 +236,12 @@ left alone."
       (goto-char (point-min))
       (while (re-search-forward "\\_<[[:alnum:]_]+\\(?:-[[:alnum:]_]+\\)*\\_>" nil t)
         (let ((word (match-string 0))
-              (beg (match-beginning 0))
-              (end (match-end 0)))
+              ;; Buffer positions are 1-based; string indices are 0-based.
+              (beg (1- (match-beginning 0)))
+              (end (1- (match-end 0))))
           (unless (or (member word '("AND" "OR" "NOT" "XOR"))
-                      (eq (char-after end) ?:)
-                      (eq (char-before beg) ?:))
+                      (eq (char-after (match-end 0)) ?:)
+                      (eq (char-before (match-beginning 0)) ?:))
             (push (list beg end (format "(name:%s OR %s)" word word)) edits)))))
     ;; Apply from the end so earlier positions stay valid.
     (dolist (edit (sort edits (lambda (a b) (> (car a) (car b)))))
@@ -202,16 +257,28 @@ A word written CLASS: restricts the search to CLASS, one of
 `docs-search--class-prefixes'; it becomes a `type:' boolean filter.
 Every other bare word W becomes (name:W OR W), so W matches any
 substring of a symbol name as well as the documentation text."
-  (let ((text (docs-search--expand-bare-words query)))
+  ;; Rewrite the class prefixes first: a term that follows one, such as
+  ;; the `describe' in `command:describe', must no longer be adjacent to
+  ;; a colon when the bare words are expanded, or it would be taken for
+  ;; a field value and left alone.
+  (let ((text query))
     (with-temp-buffer
       (insert text)
       (goto-char (point-min))
       (while (re-search-forward
-              (concat "\\_<\\(" (regexp-opt docs-search--class-prefixes)
-                      "\\):")
+              (concat "\\_<\\(" (regexp-opt docs-search--class-prefixes) "\\):")
               nil t)
         (let ((class (match-string 1)))
           (replace-match (concat "type:" class " ") t t)))
+      (setq text (buffer-string)))
+    (setq text (docs-search--expand-bare-words text))
+    ;; A rewritten prefix leaves a space where its colon was; collapse
+    ;; the runs that result.
+    (with-temp-buffer
+      (insert text)
+      (goto-char (point-min))
+      (while (re-search-forward "[ \t]+" nil t)
+        (replace-match " " t t))
       (string-trim (buffer-string)))))
 
 ;;; Searching

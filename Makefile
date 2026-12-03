@@ -53,7 +53,7 @@ check: $(MODULE)
 	$(EMACS) -Q --batch -L . -l xapian.el -l xapian-example.el -l xapian-check.el
 
 check-docs: $(MODULE)
-	$(EMACS) -Q --batch -L . -L $(DOCS_DIR) -l docs-search-check.el
+	$(EMACS) -Q --batch -L . -l docs-search-check.el
 
 check-all: check check-docs
 

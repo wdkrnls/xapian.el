@@ -6,7 +6,6 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'docs)
 (require 'docs-search)
 
 (defvar docs-search-check--failed nil)

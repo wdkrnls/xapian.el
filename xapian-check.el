@@ -38,6 +38,7 @@
   '(:id "check:multi"
     :title "check:multi"
     :type (function symbol)
+    :date "2020-01-01"
     :tags ("check")
     :body "A record carrying two classes at once, for checking.")
   "Extra record added to the example index during the checks.")
