@@ -1,7 +1,7 @@
 ;;; docs-search-check.el --- batch checks for docs-search  -*- lexical-binding: t; -*-
 
 ;; Run with:
-;;   emacs -Q --batch -L . -L /path/to/docs.el -l docs-search-check.el
+;;   emacs -Q --batch -L . -l docs-search-check.el
 
 ;;; Code:
 
@@ -40,7 +40,7 @@
 (docs-search-check--expect
  "parse: class prefix with terms"
  (docs-search--parse-query "command:describe precedence")
- "type:command (name:describe OR describe) (name:precedence OR precedence)")
+ "type:command describe precedence")
 
 (docs-search-check--expect
  "parse: bare class prefix"
@@ -50,12 +50,17 @@
 (docs-search-check--expect
  "parse: two classes"
  (docs-search--parse-query "face: command:foo")
- "type:face type:command (name:foo OR foo)")
+ "type:face type:command foo")
 
 (docs-search-check--expect
  "parse: no class"
  (docs-search--parse-query "plain words")
- "(name:plain OR plain) (name:words OR words)")
+ "plain words")
+
+(docs-search-check--expect
+ "parse: name: is left alone"
+ (docs-search--parse-query "name:mapcar")
+ "name:mapcar")
 
 ;;; A temporary index over this batch session's documented things.
 
@@ -63,12 +68,24 @@
       (file-name-as-directory (make-temp-file "docs-search-check-" t)))
 (docs-search-reindex)
 
-;; Each class filter must yield only its own class.
+;;; The index holds what it should, and nothing it should not.
 
-(dolist (case '(("type:command"  . command)
-                ("type:variable" . variable)
-                ("type:symbol"   . symbol)
-                ("type:property" . property)))
+(docs-search-check--expect
+ "car is indexed as a call"
+ (and (member "call:car" (xapian-ids docs-search-db)) t)
+ t)
+
+(docs-search-check--expect
+ "car is not indexed as a variable"
+ (member "variable:car" (xapian-ids docs-search-db))
+ nil)
+
+;;; Each class filter yields only its own class.
+
+(dolist (case '(("command:"  . command)
+                ("variable:" . variable)
+                ("symbol:"   . symbol)
+                ("property:" . property)))
   (let ((results (docs-search-check--search (car case)))
         (class (cdr case)))
     (docs-search-check--expect
@@ -78,33 +95,41 @@
                     results))
      t)))
 
-;; Name queries, which need the name: substring terms.
+;;; A bare word searches docstrings, not names.
 
 (docs-search-check--expect
- "name query finds its record"
- (and (member "call:mapcar" (docs-search-check--ids "mapcar")) t)
+ "bare word searches a docstring"
+ (and (member "call:mapcar" (docs-search-check--ids "sequence")) t)
  t)
 
 (docs-search-check--expect
- "command:name finds the command"
+ "bare word does not search a name"
+ (member "call:mapcar" (docs-search-check--ids "mapcar"))
+ nil)
+
+;;; name: searches symbol names by substring.
+
+(docs-search-check--expect
+ "name: matches a name"
+ (and (member "call:mapcar" (docs-search-check--ids "name:mapcar")) t)
+ t)
+
+(docs-search-check--expect
+ "name: matches an infix"
+ (and (member "call:mapcar" (docs-search-check--ids "call:name:apc")) t)
+ t)
+
+(docs-search-check--expect
+ "name: matches a suffix"
+ (and (member "call:mapcar" (docs-search-check--ids "call:name:car")) t)
+ t)
+
+;;; The motivating query: a command, found by its name.
+
+(docs-search-check--expect
+ "command:name:describe finds describe-bindings"
  (and (member "command:describe-bindings"
-              (docs-search-check--ids "command:bindings"))
-      t)
- t)
-
-(docs-search-check--expect
- "infix query finds the record"
- (and (member "call:mapcar" (docs-search-check--ids "call:apc")) t)
- t)
-
-;; The motivating query.  This asserts the command is found at all; if
-;; it fails, check whether this build's docstring mentions
-;; "precedence".
-
-(docs-search-check--expect
- "command:describe precedence finds describe-bindings"
- (and (member "command:describe-bindings"
-              (docs-search-check--ids "command:describe precedence"))
+              (docs-search-check--ids "command:name:describe"))
       t)
  t)
 

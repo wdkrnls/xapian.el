@@ -1,7 +1,7 @@
 ;;; docs-search.el --- Xapian search over documented Emacs things  -*- lexical-binding: t; -*-
 
 ;; Version: 0.1
-;; Package-Requires: ((emacs "31.1"))
+;; Package-Requires: ((emacs "31.1") (xapian "0.3"))
 ;; Keywords: docs, search, hypermedia
 
 ;;; Commentary:
@@ -14,17 +14,23 @@
 ;;
 ;;   call: command: variable: face: property: symbol:
 ;;
-;; Every remaining word W is matched both as prose and as any substring
-;; of a symbol name, so `call:map' finds `mapc' and `mapcar', and a
-;; bare `car' reaches `car-safe', `setcar' and `mapcar' too.  Class
-;; prefixes become boolean filters, so they never affect the ranking;
-;; only the prose half of a bare word is stemmed.
+;; Those become boolean filters, so they select rather than rank.  A
+;; bare word searches the documentation strings, stemmed, and the
+;; operators AND, OR, NOT, NEAR and "quoted phrases" all work as in
+;; Xapian; the default between bare words is OR.  Symbol names are
+;; searched only through `name:', which matches any substring of a
+;; name, so `name:map' finds `mapc' and `mapcar' and `name:car' reaches
+;; `car-safe', `setcar' and `mapcar'.
+;;
+;; The index must be built before the first search: run
+;; `M-x docs-search-reindex' once, or `docs-search-update' to refresh an
+;; existing one.  Searching without an index signals an error naming
+;; the command to run.
 ;;
 ;; This file is self-contained: the three helpers it needs from the
 ;; docs library -- `docs-list-documented-things', `docs--describe' and
 ;; `docs--emacs-class-titles' -- are vendored below, so no separate
-;; docs package has to be installed.  If you do load the real docs.el
-;; alongside this file, the later definition of those names wins.
+;; docs package has to be installed.
 
 ;;; Code:
 
@@ -72,8 +78,17 @@ Returns a plist: :functions, :variables, :faces, :properties
         funcs vars faces props)
     (mapatoms
      (lambda (sym)
-       (when (ignore-errors (documentation sym 'function)) (push sym funcs))
-       (when (ignore-errors (documentation sym 'variable)) (push sym vars))
+       ;; `documentation' answers a question about a variable by falling
+       ;; back to the function's docstring when the symbol has no
+       ;; variable documentation of its own, so a plain subr like `car'
+       ;; looks like a documented variable.  Gate each branch on the
+       ;; symbol actually having that kind of definition.
+       (when (and (fboundp sym)
+                  (ignore-errors (documentation sym 'function)))
+         (push sym funcs))
+       (when (and (or (boundp sym) (get sym 'variable-documentation))
+                  (ignore-errors (documentation sym 'variable)))
+         (push sym vars))
        ;; Only probe the properties that actually carry docstrings.
        (dolist (prop '(variable-documentation
                        function-documentation
@@ -175,6 +190,15 @@ results buffer to describe the entry at point."
 
 ;;; Indexing
 
+(defun docs-search--index-into (db)
+  "Add every documented thing to DB and commit.  Returns the count."
+  (xapian-set-fields db docs-search-fields)
+  (let ((records (docs-search--records)))
+    (dolist (record records)
+      (xapian-add db record))
+    (xapian-flush db)
+    (length records)))
+
 ;;;###autoload
 (defun docs-search-reindex ()
   "Wipe and rebuild the documentation search index."
@@ -182,13 +206,9 @@ results buffer to describe the entry at point."
   (when (file-exists-p docs-search-database-directory)
     (delete-directory docs-search-database-directory t))
   (setq docs-search-db (xapian-open docs-search-database-directory t))
-  (xapian-set-fields docs-search-db docs-search-fields)
-  (let ((records (docs-search--records)))
-    (dolist (record records)
-      (xapian-add docs-search-db record))
-    (let ((revision (xapian-flush docs-search-db)))
-      (message "Indexed %d documented things (revision %d)"
-               (length records) revision))))
+  (let ((count (docs-search--index-into docs-search-db)))
+    (message "Indexed %d documented things (revision %d)"
+             count (xapian-revision docs-search-db))))
 
 ;;;###autoload
 (defun docs-search-update ()
@@ -231,62 +251,22 @@ run.  The error distinguishes a missing index from an empty one."
 
 ;;; Query parsing
 
-(defun docs-search--expand-bare-words (text)
-  "Wrap every bare word W in TEXT as (name:W OR W).
-
-A word already carrying a field prefix, and the boolean operators, are
-left alone."
-  (let ((edits '())
-        (result text))
-    (with-temp-buffer
-      (insert text)
-      (goto-char (point-min))
-      (while (re-search-forward "\\_<[[:alnum:]_]+\\(?:-[[:alnum:]_]+\\)*\\_>" nil t)
-        (let ((word (match-string 0))
-              ;; Buffer positions are 1-based; string indices are 0-based.
-              (beg (1- (match-beginning 0)))
-              (end (1- (match-end 0))))
-          (unless (or (member word '("AND" "OR" "NOT" "XOR"))
-                      (eq (char-after (match-end 0)) ?:)
-                      (eq (char-before (match-beginning 0)) ?:))
-            (push (list beg end (format "(name:%s OR %s)" word word)) edits)))))
-    ;; Apply from the end so earlier positions stay valid.
-    (dolist (edit (sort edits (lambda (a b) (> (car a) (car b)))))
-      (setq result (concat (substring result 0 (nth 0 edit))
-                           (nth 2 edit)
-                           (substring result (nth 1 edit)))))
-    result))
-
 (defun docs-search--parse-query (query)
   "Turn QUERY into a Xapian query string.
 
 A word written CLASS: restricts the search to CLASS, one of
 `docs-search--class-prefixes'; it becomes a `type:' boolean filter.
-Every other bare word W becomes (name:W OR W), so W matches any
-substring of a symbol name as well as the documentation text."
-  ;; Rewrite the class prefixes first: a term that follows one, such as
-  ;; the `describe' in `command:describe', must no longer be adjacent to
-  ;; a colon when the bare words are expanded, or it would be taken for
-  ;; a field value and left alone.
-  (let ((text query))
-    (with-temp-buffer
-      (insert text)
-      (goto-char (point-min))
-      (while (re-search-forward
-              (concat "\\_<\\(" (regexp-opt docs-search--class-prefixes) "\\):")
-              nil t)
-        (let ((class (match-string 1)))
-          (replace-match (concat "type:" class " ") t t)))
-      (setq text (buffer-string)))
-    (setq text (docs-search--expand-bare-words text))
-    ;; A rewritten prefix leaves a space where its colon was; collapse
-    ;; the runs that result.
-    (with-temp-buffer
-      (insert text)
-      (goto-char (point-min))
-      (while (re-search-forward "[ \t]+" nil t)
-        (replace-match " " t t))
-      (string-trim (buffer-string)))))
+Nothing else is rewritten: a bare word searches the documentation
+text, and `name:' searches symbol names by substring."
+  (with-temp-buffer
+    (insert query)
+    (goto-char (point-min))
+    (while (re-search-forward
+            (concat "\\_<\\(" (regexp-opt docs-search--class-prefixes) "\\):[ \t]*")
+            nil t)
+      (let ((class (match-string 1)))
+        (replace-match (concat "type:" class " ") t t)))
+    (string-trim (buffer-string))))
 
 ;;; Searching
 
@@ -294,8 +274,8 @@ substring of a symbol name as well as the documentation text."
 (defun docs-search-documented-things (query)
   "Search the documentation of all documented Emacs things for QUERY.
 
-QUERY is a Xapian query string.  As well as the usual free-text terms,
-the following class prefixes narrow the search to one kind of thing:
+QUERY is a Xapian query string.  The following class prefixes narrow
+the search to one kind of thing:
 
   call:      non-interactive functions
   command:   interactive commands
@@ -304,18 +284,22 @@ the following class prefixes narrow the search to one kind of thing:
   property:  symbol properties
   symbol:    anything that is a symbol, i.e. everything but properties
 
-Every word is matched both in prose and as any substring of a name, so
-`call:map' finds `mapc' and `mapcar', and `car' reaches `car-safe' and
-`setcar'.  For example,
+A bare word searches the documentation strings, stemmed.  The Xapian
+operators AND, OR, NOT and NEAR and \"quoted phrases\" all work, and
+the default between bare words is OR.  Symbol names are searched only
+through `name:', which matches any substring of a name, so `name:map'
+finds `mapc' and `mapcar' and `name:car' reaches `car-safe', `setcar'
+and `mapcar'.  For example,
 
-  command:describe precedence
+  command:name:describe precedence
 
-returns commands whose documentation mentions \"describe\" or
-\"precedence\", among them `describe-bindings'.
+returns commands whose name contains \"describe\" and whose
+documentation mentions \"precedence\", among them `describe-bindings'.
 
-Results are collected asynchronously into a buffer named from the
-database revision and the query, so repeating a search is instant.
-Press \\[xapian-revert-search] to run it again, or
+The index must be built first; see `docs-search-reindex'.  Results are
+collected asynchronously into a buffer named from the database revision
+and the query, so repeating a search is instant.  Press
+\\[xapian-revert-search] to run it again, or
 \\[docs-search-describe-thing] to describe the entry at point."
   (interactive "sSearch documentation: ")
   (let* ((db (docs-search--db))

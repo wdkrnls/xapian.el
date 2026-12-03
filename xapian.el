@@ -23,7 +23,6 @@
 ;;   :prefix   the Xapian term prefix; "" means unprefixed text
 ;;   :index    exact | text | substring
 ;;   :query    content (a weighted term) | filter (ANDed boolean term)
-;;   :stem     stem this field, and pre-stem matching query terms
 ;;   :slot     also store the value in this value slot, for sorting
 ;;
 ;; The spec is stored in the database's metadata, so it travels with
@@ -35,7 +34,8 @@
 ;; The whole plist is stored verbatim and returned under :data.
 ;;
 ;; Searches are asynchronous.  Each (database, revision, query, sort)
-;; tuple maps to one buffer, named from a hash of all four.
+;; tuple maps to one buffer, named from a hash of all four.  The
+;; searches made this session are listed by `xapian-search-history'.
 ;;
 ;; This file is backed by a C++ dynamic module.  `xapian-module.cc' and
 ;; the `Makefile' are expected alongside it, and the module is compiled
@@ -75,6 +75,9 @@
   "Field spec used for a database that has none of its own.
 
 `text' is the unprefixed free-text field, queried with bare words.")
+
+(defvar xapian--databases (make-hash-table :test #'eq)
+  "Map of open database handles to the path they were opened from.")
 
 (defvar-local xapian-database nil
   "The database this buffer's results came from.")
@@ -194,6 +197,7 @@ database that has none gets `xapian-default-fields'.  Change them with
          (fields (if spec
                      (car (read-from-string spec))
                    xapian-default-fields)))
+    (puthash handle path xapian--databases)
     (xapian--set-fields handle fields stem)
     (unless spec
       (xapian-set-fields handle xapian-default-fields stem))
@@ -221,6 +225,10 @@ stale: reindex after calling this."
 (defun xapian-stemmer (db)
   "Return DB's stemmer name."
   (or (xapian-metadata db xapian--stemmer-key) xapian-default-stemmer))
+
+(defun xapian-database-path (db)
+  "Return the path DB was opened from, or nil if it is not known."
+  (gethash db xapian--databases))
 
 ;;; Parsing the result stream
 
@@ -356,6 +364,99 @@ one end rather than scattering."
       (list (if relevance "value_then_relevance" "value") slot reverse)))
    (t (error "Invalid Xapian sort spec: %S" sort))))
 
+;;; Search history
+
+(defconst xapian-searches-buffer-name "*xapian-searches*"
+  "Name of the buffer listing this session's Xapian searches.")
+
+(defvar xapian--search-history nil
+  "Searches performed this session, most recent first.
+
+Each entry is a plist with :query, :database, :sort, :key, :buffer
+and :time.  Entries are keyed by :key, so repeating a search moves its
+entry to the front rather than adding a duplicate.  Display the list
+with \\[xapian-search-history].")
+
+(defun xapian-searches--entries ()
+  "Return `tabulated-list-entries' for `xapian--search-history'."
+  (mapcar (lambda (entry)
+            (let ((key (plist-get entry :key)))
+              (list key
+                    (vector (or (plist-get entry :query) "")
+                            (or (plist-get entry :database) "")
+                            (substring key 0 8)))))
+          xapian--search-history))
+
+(defun xapian-searches-refresh (&rest _)
+  "Rebuild the current buffer from `xapian--search-history'."
+  (setq tabulated-list-entries (xapian-searches--entries))
+  (tabulated-list-print t))
+
+(defun xapian-searches-visit ()
+  "Show the results buffer for the search on the current line."
+  (interactive)
+  (let* ((key (tabulated-list-get-id))
+         (entry (cl-find key xapian--search-history
+                         :key (lambda (e) (plist-get e :key))
+                         :test #'equal)))
+    (unless entry
+      (user-error "No search on this line"))
+    (let ((buffer (get-buffer (plist-get entry :buffer))))
+      (unless buffer
+        (user-error "That search's results buffer no longer exists"))
+      (pop-to-buffer buffer))))
+
+(defvar-keymap xapian-searches-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'xapian-searches-visit
+  "g"   #'xapian-searches-refresh)
+
+(define-derived-mode xapian-searches-mode tabulated-list-mode "Xapian-Searches"
+  "Major mode listing the Xapian searches performed this session.
+
+\\<xapian-searches-mode-map>\\
+\\[xapian-searches-visit] shows the results buffer for the search at point.
+\\[xapian-searches-refresh] refreshes the list."
+  (setq tabulated-list-format
+        [("Query" 40 t)
+         ("Database" 30 t)
+         ("Hash" 8 t)])
+  (setq-local revert-buffer-function #'xapian-searches-refresh)
+  (tabulated-list-init-header)
+  (xapian-searches-refresh))
+
+;;;###autoload
+(defun xapian-search-history ()
+  "Display the Xapian searches performed in this session.
+
+The list is refreshed as new searches are made.  The Hash column is
+the same eight characters that name the search's results buffer."
+  (interactive)
+  (let ((buffer (get-buffer-create xapian-searches-buffer-name)))
+    (with-current-buffer buffer
+      (xapian-searches-mode))
+    (pop-to-buffer buffer)))
+
+(defun xapian--record-search (db query sort key buffer)
+  "Note that QUERY was searched against DB, producing BUFFER."
+  (let ((entry (list :query query
+                     :database (or (gethash db xapian--databases)
+                                   (ignore-errors (xapian-uuid db))
+                                   "")
+                     :sort sort
+                     :key key
+                     :buffer buffer
+                     :time (current-time))))
+    (setq xapian--search-history
+          (cons entry
+                (cl-remove key xapian--search-history
+                           :key (lambda (e) (plist-get e :key))
+                           :test #'equal)))
+    (when-let* ((live (get-buffer xapian-searches-buffer-name)))
+      (with-current-buffer live
+        (when (derived-mode-p 'xapian-searches-mode)
+          (xapian-searches-refresh))))))
+
 ;;; Searching
 
 (defun xapian--search-key (db query sort)
@@ -422,6 +523,7 @@ with :slot."
   (xapian--ensure-module)
   (let* ((key (xapian--search-key db query sort))
          (name (format "*xapian:%s*" (substring key 0 8))))
+    (xapian--record-search db query sort key name)
     (if (and (not force) (get-buffer name))
         (get-buffer name)
       (let ((buf (get-buffer-create name)))
