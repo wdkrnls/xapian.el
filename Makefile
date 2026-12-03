@@ -62,14 +62,17 @@ check-all: check check-docs
 # A tarball whose top directory holds everything package-install-file
 # needs: the Lisp, the package descriptor, the module source and the
 # Makefile, so the module can be compiled on first use.
-dist: xapian.el xapian-pkg.el xapian-module.cc Makefile
+
+PKG_FILES := xapian.el xapian-module.cc Makefile docs-search.el
+
+dist: $(PKG_FILES) xapian-pkg.el
 	rm -rf $(PKGNAME) $(PKGNAME).tar
+	sed -i 's/^(define-package "xapian" "[^"]*"/(define-package "xapian" "$(VERSION)"/' xapian-pkg.el
 	mkdir -p $(PKGNAME)
-	cp xapian.el xapian-pkg.el xapian-module.cc Makefile $(PKGNAME)/
+	cp $(PKG_FILES) xapian-pkg.el $(PKGNAME)/
 	tar -cf $(PKGNAME).tar $(PKGNAME)
 	rm -rf $(PKGNAME)
 	@echo "Wrote $(PKGNAME).tar"
-	@echo "Install with: M-x package-install-file RET $(CURDIR)/$(PKGNAME).tar"
 
 install: $(MODULE)
 	install -d $(LISPDIR)

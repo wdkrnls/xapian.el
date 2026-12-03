@@ -1,6 +1,6 @@
 ;;; xapian.el --- generic Xapian indexes for Emacs data  -*- lexical-binding: t; -*-
 
-;; Version: 0.2
+;; Version: 0.3
 ;; Package-Requires: ((emacs "31.1"))
 ;; Keywords: data, search, hypermedia
 

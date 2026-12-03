@@ -213,14 +213,21 @@ been removed -- are deleted."
                (length records) (length stale)))))
 
 (defun docs-search--db ()
-  "Return the search database, or signal if it has not been built."
+  "Return the search database, or signal if it has not been indexed.
+
+Never builds the index: that takes several seconds, and a search
+command that silently freezes is worse than one that tells you what to
+run.  The error distinguishes a missing index from an empty one."
   (cond
    (docs-search-db docs-search-db)
-   ((file-exists-p docs-search-database-directory)
-    (setq docs-search-db (xapian-open docs-search-database-directory t))
-    docs-search-db)
+   ((not (file-exists-p docs-search-database-directory))
+    (user-error "No docs search index yet; run M-x docs-search-reindex"))
    (t
-    (user-error "No docs search index yet; run M-x docs-search-reindex"))))
+    (setq docs-search-db (xapian-open docs-search-database-directory t))
+    (when (zerop (xapian-doccount docs-search-db))
+      (setq docs-search-db nil)
+      (user-error "The docs search index is empty; run M-x docs-search-reindex"))
+    docs-search-db)))
 
 ;;; Query parsing
 
