@@ -212,11 +212,11 @@ void index_value(Xapian::Document &doc, Xapian::TermGenerator &tg,
     break;
   case IndexMode::Text:
   default:
-    /* STEM_ALL stems prefixed terms too, which is what :stem asks for.
-       Without it, STEM_SOME leaves prefixed terms alone and only stems
-       the unprefixed text. */
-    tg.set_stemming_strategy(f.stem ? Xapian::TermGenerator::STEM_ALL
-                                    : Xapian::TermGenerator::STEM_SOME);
+    /* STEM_SOME is what the query parser assumes: it stems terms with
+       no prefix and leaves prefixed terms (identifiers) alone.  STEM_ALL
+       here would store a different term than the parser searches for,
+       so unprefixed text would stop matching. */
+    tg.set_stemming_strategy(Xapian::TermGenerator::STEM_SOME);
     tg.index_text(s, 1, f.prefix);
     break;
   }
@@ -225,7 +225,12 @@ void index_value(Xapian::Document &doc, Xapian::TermGenerator &tg,
 /* Rewrite "name:word" to "name:stem(word)" for fields with :stem, so a
    stemmed prefixed field matches inflections.  Xapian's parser will not
    do this itself: STEM_SOME skips prefixed terms and STEM_ALL would
-   stem the fields that must stay exact. */
+   stem the fields that must stay exact.
+
+   Note: with the index side also on STEM_SOME, a *prefixed* field is
+   never stemmed at index time, so :stem only has an effect on the
+   unprefixed field.  A prefixed field that needs stemming has to be
+   pre-stemmed in C++ and indexed under the prefix with STEM_NONE. */
 std::string prestem_query(const std::string &q, const std::vector<Field> &fields,
                           const Xapian::Stem &stem)
 {
