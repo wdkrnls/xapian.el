@@ -16,6 +16,9 @@
  *     <score>\t<length>\n<length bytes of stored data>
  *
  * terminated by "END", or "ERROR\t<description>".
+ *
+ * Set XAPIAN_DEBUG in the environment for a stderr trace of the field
+ * spec, the prepared and parsed query, and the match count.
  */
 
 #include <emacs-module.h>
@@ -26,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -41,6 +45,8 @@ int plugin_is_GPL_compatible = 1;
 }
 
 namespace {
+
+bool debug_enabled() { return ::getenv("XAPIAN_DEBUG") != nullptr; }
 
 /* ------------------------------------------------------------------ */
 /* Emacs plumbing                                                      */
@@ -370,6 +376,15 @@ emacs_value Fset_fields(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
   try { db->stem = Xapian::Stem(stem_name); }
   catch (const Xapian::Error &) { db->stem = Xapian::Stem("none"); }
   db->fields = std::move(fields);
+
+  if (debug_enabled()) {
+    for (const Field &f : db->fields)
+      ::fprintf(stderr,
+                "xapian: field name=%s key=%s prefix=%s index=%d query=%d stem=%d slot=%d\n",
+                f.name.c_str(), f.key.c_str(), f.prefix.c_str(),
+                static_cast<int>(f.index), static_cast<int>(f.query),
+                static_cast<int>(f.stem), f.slot);
+  }
   return et(env);
 }
 
@@ -428,6 +443,17 @@ emacs_value Fadd(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
     doc.add_boolean_term("Q" + id);
     doc.add_value(0, id);
     db->db.replace_document("Q" + id, doc);
+
+    if (debug_enabled()) {
+      std::string terms;
+      for (Xapian::TermIterator t = doc.termlist_begin();
+           t != doc.termlist_end(); ++t) {
+        if (!terms.empty()) terms += " ";
+        terms += *t;
+      }
+      ::fprintf(stderr, "xapian: add %s terms=[%s]\n",
+                id.c_str(), terms.c_str());
+    }
     return mkstring(env, id);
   } catch (const Xapian::Error &e) {
     signal_error(env, "xapian-add: " + e.get_description());
@@ -539,11 +565,7 @@ emacs_value Fset_metadata(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
   }
 }
 
-/* Every committed record id, sorted, by walking the Q postings.  The
-   application compares this against the ids it wants present and
-   deletes the difference, which is how incremental updates prune
-   records whose source has gone away.  Pending, uncommitted adds are
-   not visible: flush first. */
+/* Every committed record id, sorted, by walking the Q postings. */
 emacs_value Fids(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
                  void *) noexcept
 {
@@ -582,14 +604,6 @@ emacs_value Fids(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
 
 /* ------------------------------------------------------------------ */
 /* xapian--start-search                                                */
-/*                                                                     */
-/* Binds a Unix socket at SOCKET, then returns immediately.  A         */
-/* detached thread accepts one connection and writes the wire format   */
-/* above, then closes it.  The thread touches no Emacs state.          */
-/*                                                                     */
-/* SORT-MODE is "relevance" (default), "value", "value_then_relevance" */
-/* or "relevance_then_value"; SORT-SLOT is a value slot; SORT-REVERSE  */
-/* reverses the value ordering.                                        */
 /* ------------------------------------------------------------------ */
 
 emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
@@ -626,8 +640,6 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
                          : -1;
   bool sort_reverse = (nargs > 6) && !is_nil(env, args[6]);
 
-  /* Bind and listen on this thread, so the socket is ready before Lisp
-     connects. */
   int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
   if (lfd < 0) {
     signal_error(env, "xapian--start-search: socket() failed");
@@ -678,6 +690,11 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
                           ? Xapian::Query::MatchAll
                           : qp.parse_query(prepared);
 
+      if (debug_enabled())
+        ::fprintf(stderr, "xapian: query='%s' prepared='%s' parsed=%s sort=%s/%ld/%d\n",
+                  query.c_str(), prepared.c_str(), q.get_description().c_str(),
+                  sort_mode.c_str(), (long)sort_slot, (int)sort_reverse);
+
       Xapian::Enquire enq(snapshot);
       enq.set_query(q);
       if (sort_slot >= 0) {
@@ -690,6 +707,10 @@ emacs_value Fstart_search(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
           enq.set_sort_by_relevance_then_value(slot, sort_reverse);
       }
       Xapian::MSet mset = enq.get_mset(0, static_cast<Xapian::doccount>(limit));
+
+      if (debug_enabled())
+        ::fprintf(stderr, "xapian: %u matches\n",
+                  static_cast<unsigned>(mset.get_matches_estimated()));
 
       for (Xapian::MSetIterator i = mset.begin(); i != mset.end(); ++i) {
         std::string data = i.get_document().get_data();
