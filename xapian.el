@@ -36,6 +36,12 @@
 ;;
 ;; Searches are asynchronous.  Each (database, revision, query, sort)
 ;; tuple maps to one buffer, named from a hash of all four.
+;;
+;; This file is backed by a C++ dynamic module.  `xapian-module.cc' and
+;; the `Makefile' are expected alongside it, and the module is compiled
+;; on first use if it is missing or older than its source.  The build
+;; needs a C++ compiler, Xapian's development files, and pkg-config;
+;; its output goes to the `*xapian-build*' buffer.
 
 ;;; Code:
 
@@ -46,14 +52,6 @@
   "Generic Xapian indexes for Emacs data."
   :group 'data
   :prefix "xapian-")
-
-(defcustom xapian-module-file
-  (expand-file-name "xapian-module"
-                    (file-name-directory (or load-file-name
-                                             buffer-file-name
-                                             default-directory)))
-  "Base name, without extension, of the compiled Xapian module."
-  :type 'file)
 
 (defcustom xapian-default-limit 200
   "Default maximum number of search results."
@@ -102,12 +100,70 @@
 (defvar-local xapian--pending-score nil)
 (defvar-local xapian--done nil)
 
-;;; Module loading
+;;; Module loading and building
+
+(defcustom xapian-module-file
+  (expand-file-name "xapian-module"
+                    (file-name-directory (or load-file-name
+                                             buffer-file-name
+                                             default-directory)))
+  "Base name, without extension, of the compiled Xapian module.
+
+`xapian-module.cc' and the `Makefile' are expected to sit next to
+this file, and the compiled module is written to the same directory."
+  :type 'file)
+
+(defcustom xapian-build-command "make"
+  "Shell command that builds the Xapian module.
+
+Run in the directory holding `xapian-module.cc'.  The build needs a
+C++ compiler, Xapian's development files, and pkg-config."
+  :type 'string)
+
+(defun xapian--module-directory ()
+  "Directory holding the module's source and binary."
+  (file-name-directory xapian-module-file))
+
+(defun xapian--module-binary ()
+  "Path of the compiled module."
+  (concat xapian-module-file module-file-suffix))
+
+(defun xapian--module-up-to-date-p ()
+  "Non-nil if the compiled module is present and newer than its source."
+  (let ((binary (xapian--module-binary))
+        (source (expand-file-name "xapian-module.cc"
+                                  (xapian--module-directory))))
+    (and (file-exists-p binary)
+         (or (not (file-exists-p source))
+             (file-newer-than-file-p binary source)))))
+
+(defun xapian--build-module ()
+  "Compile the module, signalling an error if the build fails.
+
+The build's output goes to the `*xapian-build*' buffer, which is
+displayed when the command fails."
+  (let* ((dir (xapian--module-directory))
+         (default-directory dir)
+         (buffer (get-buffer-create "*xapian-build*")))
+    (unless (file-exists-p (expand-file-name "Makefile" dir))
+      (user-error "Cannot build the Xapian module: no Makefile in %s" dir))
+    (with-current-buffer buffer
+      (erase-buffer)
+      (insert (format "Building the Xapian module in %s\n\n" dir)))
+    (let ((status (call-process shell-file-name nil buffer nil
+                                shell-command-switch xapian-build-command)))
+      (unless (and (integerp status) (zerop status))
+        (display-buffer buffer)
+        (user-error "Xapian module build failed; see buffer %s"
+                    (buffer-name buffer))))))
 
 (defun xapian--ensure-module ()
-  "Load the dynamic module if it is not already loaded."
+  "Load the dynamic module, compiling it first if it is missing or stale."
   (unless (fboundp 'xapian--open)
-    (module-load (concat xapian-module-file module-file-suffix))))
+    (unless (xapian--module-up-to-date-p)
+      (message "Building the Xapian module...")
+      (xapian--build-module))
+    (module-load (xapian--module-binary))))
 
 ;;; Serialisation
 

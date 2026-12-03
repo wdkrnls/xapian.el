@@ -1,14 +1,18 @@
 # Makefile for the Emacs Xapian dynamic module.
 #
+#   make              build the module
 #   make check        build + run the module smoke tests
-#   make check-docs   run the docs-search tests (needs docs.el)
+#   make check-docs   run the docs-search tests
 #   make check-all    both
+#   make dist         build an installable tarball
 #   make install      install under $(PREFIX)
 #   make clean
 
 EMACS ?= emacs
 CXX   ?= c++
 
+VERSION       := $(shell sed -n 's/^;; Version: //p' xapian.el | head -1)
+PKGNAME       := xapian-$(VERSION)
 MODULE_SUFFIX := $(shell $(EMACS) -Q --batch --eval '(princ module-file-suffix)' 2>/dev/null)
 MODULE        := xapian-module$(MODULE_SUFFIX)
 
@@ -28,8 +32,6 @@ ifeq ($(strip $(XAPIAN_CFLAGS)),)
 $(warning Xapian not found: is pkg-config on PATH and xapian-core installed?)
 endif
 
-DOCS_DIR ?= ../docs.el
-
 CPPFLAGS += $(XAPIAN_CFLAGS)
 ifneq ($(strip $(EMACS_INCLUDE)),)
 CPPFLAGS += -I$(EMACS_INCLUDE)
@@ -42,7 +44,7 @@ LDLIBS   += $(XAPIAN_LIBS) -lpthread
 PREFIX ?= $(HOME)/.local
 LISPDIR = $(DESTDIR)$(PREFIX)/share/emacs/site-lisp/xapian
 
-.PHONY: all clean install check check-docs check-all
+.PHONY: all clean install check check-docs check-all dist
 
 all: $(MODULE)
 
@@ -57,10 +59,23 @@ check-docs: $(MODULE)
 
 check-all: check check-docs
 
+# A tarball whose top directory holds everything package-install-file
+# needs: the Lisp, the package descriptor, the module source and the
+# Makefile, so the module can be compiled on first use.
+dist: xapian.el xapian-pkg.el xapian-module.cc Makefile
+	rm -rf $(PKGNAME) $(PKGNAME).tar
+	mkdir -p $(PKGNAME)
+	cp xapian.el xapian-pkg.el xapian-module.cc Makefile $(PKGNAME)/
+	tar -cf $(PKGNAME).tar $(PKGNAME)
+	rm -rf $(PKGNAME)
+	@echo "Wrote $(PKGNAME).tar"
+	@echo "Install with: M-x package-install-file RET $(CURDIR)/$(PKGNAME).tar"
+
 install: $(MODULE)
 	install -d $(LISPDIR)
-	install -m 644 xapian.el xapian-example.el $(LISPDIR)
+	install -m 644 xapian.el $(LISPDIR)
 	install -m 755 $(MODULE) $(LISPDIR)
 
 clean:
-	rm -f $(MODULE)
+	rm -f $(MODULE) $(PKGNAME).tar
+	rm -rf $(PKGNAME)
