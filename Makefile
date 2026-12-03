@@ -41,7 +41,7 @@ $(MODULE): xapian-module.cc
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
 
 check: $(MODULE)
-	$(EMACS) -Q --batch -L . -l xapian.el -l xapian-example.el --eval '(progn (xapian-example-index t) (princ (format "%S\n" (xapian-example-search-sync "list accessor"))))'
+	$(EMACS) -Q --batch -L . -l xapian.el -l xapian-example.el -l xapian-check.el
 
 install: $(MODULE)
 	install -d $(LISPDIR)

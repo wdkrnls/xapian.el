@@ -163,12 +163,21 @@ With FORCE, wipe any existing database first."
 
 ;;; Results display
 
+(defun xapian-example-type-string (type)
+  "Render TYPE, a string, symbol, or list of either, as a string."
+  (mapconcat (lambda (c)
+               (cond ((symbolp c) (symbol-name c))
+                     ((stringp c) c)
+                     (t (format "%s" c))))
+             (ensure-list type)
+             ", "))
+
 (defun xapian-example-entry (result)
   "Turn RESULT into a `tabulated-list' entry."
   (let ((d (plist-get result :data)))
     (list (plist-get d :id)
           (vector (or (plist-get d :title) (plist-get d :id))
-                  (or (plist-get d :type) "")
+                  (xapian-example-type-string (plist-get d :type))
                   (mapconcat #'identity (plist-get d :tags) ", ")
                   (or (plist-get d :author) "")
                   (format "%.2f" (plist-get result :score))))))
@@ -201,12 +210,14 @@ With FORCE, wipe any existing database first."
   (pop-to-buffer (xapian-search xapian-example-db query nil
                                 #'xapian-example-results-mode)))
 
-(defun xapian-example-search-sync (query &optional limit)
+(defun xapian-example-search-sync (query &optional limit filter)
   "Search QUERY synchronously and return the result plists.
-Only useful from batch code and tests."
+LIMIT bounds the number of results.  FILTER, if given, is a list of
+class names the results must carry.  Only useful from batch code and
+tests."
   (unless xapian-example-db (xapian-example-index))
   (let ((buf (xapian-search xapian-example-db query t
-                            #'xapian-example-results-mode limit)))
+                            #'xapian-example-results-mode limit filter)))
     (with-current-buffer buf
       (while (and xapian--process
                   (process-live-p xapian--process)
