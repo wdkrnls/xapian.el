@@ -33,6 +33,11 @@
 ;; on a result opens the page at the match, and `g' runs the search
 ;; again.
 ;;
+;; Which pages are indexed is `man-search-languages': by default only
+;; the untranslated ones, `all' for every translation, or a language tag
+;; such as "de" for that language as well.  This is the Guile script's
+;; --lang argument.
+;;
 ;; Reading every page means running `man' once per page, which is the
 ;; slow part of a reindex.  `man-search-update' avoids it for pages whose
 ;; size and modification time have not changed.  A page that cannot be
@@ -68,6 +73,18 @@ width, so changing it invalidates the index."
   "Directories to look for man pages in.
 Nil means `man-search--default-roots'."
   :type '(repeat directory))
+
+(defcustom man-search-languages nil
+  "Which translations of a page to index.
+
+Nil indexes only the untranslated pages, which is what `man' shows when
+there is no locale-specific version.  The string \"all\" indexes every
+translation, and any other string is a language tag such as \"de\" or
+\"de_DE\", which indexes that language as well as the untranslated
+pages.  This is the Guile script's --lang argument."
+  :type '(choice (const :tag "Untranslated pages only" nil)
+                 (const :tag "Every translation" "all")
+                 string))
 
 (defcustom man-search-default-limit 200
   "Maximum number of search results to retrieve."
@@ -136,8 +153,10 @@ pages the same way it does to man itself."
     (when (string-match "\\`\\(.+\\)\\.\\([0-9][a-zA-Z]*\\)\\'" file)
       (cons (match-string 1 file) (match-string 2 file)))))
 
-(defun man-search--find (root)
+(defun man-search--find (root &optional name)
   "Return the files under ROOT, following symlinks.
+
+With NAME, return only the files whose name matches that shell pattern.
 
 `find -L' is used rather than `directory-files-recursively' because a
 Guix profile's `share/man' is a farm of symlinks into the store, and its
@@ -150,8 +169,12 @@ long as ROOT is."
       (when (ignore-errors
               (zerop (call-process
                       shell-file-name nil t nil shell-command-switch
-                      (format "find -L %s -type f 2>/dev/null"
-                              (shell-quote-argument root)))))
+                      (format "find -L %s %s -type f 2>/dev/null"
+                              (shell-quote-argument (expand-file-name root))
+                              (if name
+                                  (concat "-name "
+                                          (shell-quote-argument name))
+                                "")))))
         (split-string (buffer-string) "\n" t)))))
 
 (defun man-search--subdirectory (root path)
@@ -162,13 +185,23 @@ long as ROOT is."
                (> (length name) (length prefix)))
       (car (split-string (substring name (length prefix)) "/")))))
 
+(defun man-search--wanted-directory-p (directory)
+  "Non-nil if DIRECTORY, the first component under a root, is wanted.
+
+A directory is wanted if its name starts with \"man\", which is where
+the pages `man' itself shows live.  With `man-search-languages' set,
+the language directories beside them are wanted too."
+  (or (string-prefix-p "man" directory)
+      (and man-search-languages
+           (or (string= man-search-languages "all")
+               (string= directory man-search-languages)
+               (string-prefix-p (concat man-search-languages ".") directory)
+               (string-prefix-p (concat man-search-languages "_") directory)))))
+
 (defun man-search--files-by-root (roots)
   "Return an alist of (ROOT . FILES) for the man pages under ROOTS.
 
-A page is a file under a directory whose name starts with \"man\".
-That is what keeps the preformatted `cat' pages, and the locale
-directories that hold translated pages, out of the index; add a
-directory to `man-search-roots' to index one deliberately."
+A page is a file in a wanted directory whose name is `NAME.SECTION'."
   (let ((result nil))
     (dolist (root roots)
       (let ((root (expand-file-name root))
@@ -177,7 +210,7 @@ directory to `man-search-roots' to index one deliberately."
           (dolist (path (man-search--find root))
             (let ((directory (man-search--subdirectory root path)))
               (when (and directory
-                         (string-prefix-p "man" directory)
+                         (man-search--wanted-directory-p directory)
                          (file-regular-p path)
                          (man-search--page-info path))
                 (push path files)))))
@@ -665,34 +698,53 @@ same text the offsets were taken from."
 
 ;;;###autoload
 (defun man-search-inspect (page word)
-  "Report how PAGE is indexed, and whether WORD survives its rendering.
+  "Report why PAGE does or does not match WORD.
 
-PAGE is a man page name such as \"emacsclient\".  The buffer first lists
-the directories that were searched and how many pages each contributed,
-which is where a missing root or an unread symlinked directory shows
-up.  Then, for every file matching PAGE, it reports whether the index
-holds it, whether it rendered, and whether WORD appears in the rendered
-text -- the three things that have to be true for a search to find it."
+PAGE is a man page name such as \"emacsclient\".  The buffer reports,
+in order:
+
+  - every root that was searched and how many pages it contributed,
+    which is where a missing root shows up;
+  - what `find' can see for PAGE under each root, which is where a
+    symlinked or otherwise unreachable directory shows up;
+  - for each file the scan did find, whether the index holds it,
+    whether it rendered, and whether WORD survives the rendering.
+
+Those are the three things that have to be true for a search to find
+the page, and the report says which one is false."
   (interactive "sMan page: \nsWord to look for: ")
-  (let* ((by-root (man-search--files-by-root (man-search--roots)))
+  (let* ((roots (man-search--roots))
+         (by-root (man-search--files-by-root roots))
          (all (apply #'append (mapcar #'cdr by-root)))
-         (files (seq-filter
-                 (lambda (path)
-                   (equal (car (man-search--page-info path)) page))
-                 all))
+         (scanned (seq-filter
+                   (lambda (path)
+                     (equal (car (man-search--page-info path)) page))
+                   all))
          (ids (and (file-exists-p man-search-database-directory)
                    (xapian-ids (man-search--db))))
          (buffer (get-buffer-create "*man-search-inspect*")))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert (format "Roots searched: %d page(s) in total\n\n" (length all)))
+        (insert (format "Page: %s\nWord: %s\n" page word))
+        (insert (format "Languages: %s\n\n"
+                        (or man-search-languages "untranslated only")))
+        (insert (format "Roots, with the pages each contributed (%d in all):\n"
+                        (length all)))
         (dolist (entry by-root)
-          (insert (format "  %-52s %d\n" (car entry) (length (cdr entry)))))
-        (insert (format "\nFiles named %s:\n" page))
-        (if (null files)
-            (insert "  none\n")
-          (dolist (path files)
+          (insert (format "  %-50s %d\n" (car entry) (length (cdr entry)))))
+        (insert (format "\nWhat `find' sees for %s.* under each root:\n" page))
+        (dolist (root roots)
+          (let ((found (man-search--find root (concat page ".*"))))
+            (insert (format "  %s\n" root))
+            (if found
+                (dolist (path found)
+                  (insert (format "    %s\n" path)))
+              (insert "    (nothing)\n"))))
+        (insert (format "\nWhat the scan kept, and what became of it:\n"))
+        (if (null scanned)
+            (insert "  nothing\n")
+          (dolist (path scanned)
             (let* ((text (man-search--render path))
                    (position (and text (string-match (regexp-quote word) text))))
               (insert (format "\n%s\n" path))
@@ -712,9 +764,8 @@ text -- the three things that have to be true for a search to find it."
                                  (substring text
                                             (max 0 (- position 30))
                                             (min (length text) (+ position 60))))))))))
-        (insert (format "\nWord: %s\n" word)))
-      (special-mode))
-    (display-buffer buffer)))
+        (special-mode))
+      (display-buffer buffer))))
 
 ;;; Results buffer
 
