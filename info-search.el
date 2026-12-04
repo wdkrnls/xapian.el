@@ -7,7 +7,7 @@
 ;;; Commentary:
 
 ;; A Xapian index over the Info manuals installed on this system, in the
-;; style of the Guile shell program `noinfo'.  Each node of each manual is one
+;; style of the Guile `info-index.scm'.  Each node of each manual is one
 ;; document, holding the node's text, and the manual's hierarchy is
 ;; flattened into the index so that a prefix can reach down the tree.
 ;;
@@ -309,7 +309,9 @@ not merely to the next comma, because node names may themselves contain
 
 \"6 Choosing Files\" gives (\"6\" . \"Choosing Files\"), \"Appendix A
 Changes\" gives (\"A\" . \"Changes\"), and anything else gives
-\(nil . HEADING)."
+\(nil . HEADING).  NUMBER is what the results buffer's \"Ch.\" column
+shows, and it is nil for the many manuals that do not number their
+headings."
   (cond
    ((string-match "\\`\\([0-9]+\\(?:\\.[0-9]+\\)*\\)[ \t]+\\(.*\\)\\'" heading)
     (cons (match-string 1 heading) (match-string 2 heading)))
@@ -485,7 +487,10 @@ the root down to the node itself.  Every node in the lineage contributes
 its name and title under `node:' and its chapter number under
 `chapter:', which is what makes those prefixes reach down the tree; the
 node's own name and title, and its body and menus, are indexed
-unprefixed as well."
+unprefixed as well.
+
+`:info-label' is the dir label, kept for display: it is the manual's long
+name, \"Emacs Lisp Intro\" where the target is `eintr'."
   (let ((names (delq nil (mapcar (lambda (nd) (plist-get nd :name)) lineage)))
         (titles (delq nil (mapcar (lambda (nd) (plist-get nd :title)) lineage)))
         (numbers (delq nil (mapcar (lambda (nd) (plist-get nd :number)) lineage))))
@@ -498,6 +503,7 @@ unprefixed as well."
           :info-name (plist-get node :name)
           :info-title (plist-get node :title)
           :info-manual target
+          :info-label label
           :info-node (plist-get node :name)
           :info-number (plist-get node :number))))
 
@@ -748,7 +754,7 @@ body and menus, and nothing else.
 
 Results are collected asynchronously into a buffer named from the
 database revision and the query.  Press \\[info-search-view-node] to
-show the node, or \\[xapian-revert-search] to search again."
+open the node in Info, or \\[xapian-revert-search] to search again."
   (interactive "sSearch Info: ")
   (let* ((db (info-search--db))
          (buffer (xapian-search db query nil #'info-search-results-mode
@@ -820,23 +826,57 @@ the head of the text is shown instead."
                 (format "\n%s\n" menus)
               ""))))
 
-(defun info-search--goto-match (query)
-  "Move point to the earliest match in the buffer of any word of QUERY."
-  (let ((best nil))
-    (save-excursion
-      (dolist (word (info-search--query-words query))
-        (goto-char (point-min))
-        (when (search-forward word nil t)
-          (let ((position (match-beginning 0)))
-            (when (or (not best) (< position best))
-              (setq best position))))))
-    (goto-char (or best (point-min)))))
+;;; Opening a node
+
+(defun info-search--open-node (names node)
+  "Open NODE from the first of NAMES that Info can find.
+
+NAMES is tried in order.  Returns the name that worked, or nil, so the
+caller can say what was tried.  Each name is used as the file part of an
+Info reference, `(NAME)NODE'; Info splits that at the first close paren,
+so a node name containing one is still passed through intact."
+  (let ((opened nil))
+    (while (and names (not opened))
+      (let ((name (car names)))
+        (condition-case nil
+            (progn
+              (info (format "(%s)%s" name node))
+              (setq opened name))
+          (error nil)))
+      (setq names (cdr names)))
+    opened))
 
 (defun info-search-view-node ()
-  "Display the node of the result at point, positioned at the match.
+  "Show the node of the result at point in Info itself.
 
-The node is shown from the text the index stored, so what is displayed is
-what was searched."
+Info is asked for the manual by target first and then by its dir label,
+because a dir entry whose label and file differ in case resolves for
+neither spelling first tried.  When Info cannot find the node -- which
+happens for a manual on `info-search-roots' that is not on INFOPATH --
+the text the index stored is shown instead, so the match is still
+visible."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (result (seq-find (lambda (r) (equal (plist-get r :id) id))
+                           xapian-results)))
+    (unless result
+      (user-error "No node on this line"))
+    (let* ((data (plist-get result :data))
+           (node (plist-get data :info-node))
+           (names (delq nil (delete-dups
+                             (list (plist-get data :info-manual)
+                                   (plist-get data :info-label))))))
+      (unless (info-search--open-node names node)
+        (info-search-show-snapshot)
+        (message "Info cannot find (%s)%s; showing the indexed text"
+                 (or (car names) "?") node)))))
+
+(defun info-search-show-snapshot ()
+  "Show the text of the node at point as the index stored it.
+
+This is what was searched, so it is the way to see why a node matched
+when the rendered page looks different, or to read a node whose manual
+Info cannot reach."
   (interactive)
   (let* ((id (tabulated-list-get-id))
          (result (seq-find (lambda (r) (equal (plist-get r :id) id))
@@ -845,8 +885,9 @@ what was searched."
       (user-error "No node on this line"))
     (let* ((data (plist-get result :data))
            (buffer (get-buffer-create
-                    (format "*info: %s %s*"
-                            (or (plist-get data :info-manual) "")
+                    (format "*info indexed: %s %s*"
+                            (or (plist-get data :info-label)
+                                (plist-get data :info-manual) "")
                             (or (plist-get data :info-node) "")))))
       (with-current-buffer buffer
         (special-mode)
@@ -854,7 +895,15 @@ what was searched."
           (erase-buffer)
           (insert (info-search--node-text data))
           (goto-char (point-min))
-          (info-search--goto-match (or info-search--query ""))))
+          (let ((best nil))
+            (save-excursion
+              (dolist (word (info-search--query-words (or info-search--query "")))
+                (goto-char (point-min))
+                (when (search-forward word nil t)
+                  (let ((position (match-beginning 0)))
+                    (when (or (not best) (< position best))
+                      (setq best position))))))
+            (goto-char (or best (point-min))))))
       (pop-to-buffer buffer))))
 
 ;;; Explaining a manual's presence or absence
@@ -937,7 +986,8 @@ to find the node, and the report says which one is false."
                        "\n"
                        (or (plist-get data :menu) ""))))
     (list (plist-get result :id)
-          (vector (format "(%s)%s"
+          (vector (or (plist-get data :info-label) "")
+                  (format "(%s)%s"
                           (or (plist-get data :info-manual) "")
                           (or (plist-get data :info-node) ""))
                   (or (plist-get data :info-number) "")
@@ -947,12 +997,18 @@ to find the node, and the report says which one is false."
                                         info-search-snippet-width)))))
 
 (defun info-search-render ()
-  "Render `xapian-results' into the current buffer as a table."
+  "Render `xapian-results' into the current buffer as a table.
+
+The columns are the manual's long name from the dir file, the node as
+`(target)name', the chapter number its heading begins with, the score,
+and a snippet of the matched text.  The chapter column is empty for the
+many manuals that do not number their headings."
   (setq-local tabulated-list-format
-              [("Node" 34 t)
-               ("No." 6 t)
-               ("Score" 7 t)
-               ("Match" 60 nil)])
+              (vector (list "Manual" 26 t)
+                      (list "Node" 34 t)
+                      (list "Ch." 5 t)
+                      (list "Score" 7 t)
+                      (list "Match" info-search-snippet-width nil)))
   (setq-local tabulated-list-entries
               (mapcar (lambda (result)
                         (info-search--row result (or info-search--query "")))
@@ -962,13 +1018,15 @@ to find the node, and the report says which one is false."
 
 (defvar-keymap info-search-results-mode-map
   :parent xapian-results-mode-map
-  "RET" #'info-search-view-node)
+  "RET" #'info-search-view-node
+  "v"   #'info-search-show-snapshot)
 
 (define-derived-mode info-search-results-mode xapian-results-mode "Info-Search"
   "Major mode for `info-search' results.
 
 \\<info-search-results-mode-map>\\
-\\[info-search-view-node] shows the node at point.
+\\[info-search-view-node] opens the node at point in Info.
+\\[info-search-show-snapshot] shows the text the index stored instead.
 \\[xapian-revert-search] runs the search again from scratch."
   (setq-local xapian-results-render-function #'info-search-render)
   (setq-local header-line-format
