@@ -1,0 +1,580 @@
+;;; man-search.el --- Xapian search over man pages  -*- lexical-binding: t; -*-
+
+;; Version: 0.1
+;; Package-Requires: ((emacs "31.1") (xapian "0.3"))
+;; Keywords: man, search, hypermedia
+
+;;; Commentary:
+
+;; A Xapian index over the man pages installed on this system, built the
+;; way the Guile `man-index.scm' builds its own: each page is rendered
+;; once with `man --nh -Tutf8 -l' at a fixed width, its section headings
+;; are found, and the body of each section is indexed under a prefix
+;; named after that section.  So `description:' searches within
+;; DESCRIPTION sections, `synopsis:' within SYNOPSIS, and a bare word
+;; searches the whole page.
+;;
+;; Two prefixes come from the page's structure rather than its text:
+;;
+;;   has:      pages containing a given section, e.g. `has:see_also'
+;;   section:  pages from a given manual section, e.g. `section:3'
+;;
+;; Every offset the index records is an offset into the page as rendered
+;; at `man-search-width', which is why the width is fixed and why
+;; changing it means reindexing.
+;;
+;;   M-x man-search-reindex   build the index from scratch
+;;   M-x man-search-update    re-read only the pages that changed
+;;   M-x man-search           search it
+;;
+;; Searching puts results in a `tabulated-list-mode' buffer.  `RET' on a
+;; result opens the page at the match, and `g' runs the search again.
+;;
+;; Reading every page means running `man' once per page, which is the
+;; slow part of a reindex, and a full reindex holds the parsed pages in
+;; memory while it collects the set of section names.  `man-search-update'
+;; avoids both for pages whose size and modification time have not
+;; changed.
+
+;;; Code:
+
+(require 'xapian)
+(require 'tabulated-list)
+(require 'seq)
+(require 'subr-x)
+
+(defgroup man-search nil
+  "Search man pages."
+  :group 'docs
+  :prefix "man-search-")
+
+(defcustom man-search-database-directory
+  (expand-file-name "man-search" user-emacs-directory)
+  "Directory holding the Xapian index of man pages."
+  :type 'directory)
+
+(defcustom man-search-width 80
+  "Width man pages are rendered at before being indexed.
+
+Every offset in the index is an offset into text rendered at this
+width, so changing it invalidates the index."
+  :type 'natnum)
+
+(defcustom man-search-roots nil
+  "Directories to look for man pages in.
+Nil means `man-search--default-roots'."
+  :type '(repeat directory))
+
+(defcustom man-search-default-limit 200
+  "Maximum number of search results to retrieve."
+  :type 'natnum)
+
+(defvar man-search-db nil
+  "Handle for the man page search database.")
+
+(defconst man-search--manifest-key "man-search.manifest"
+  "Metadata key under which the update manifest is stored.")
+
+(defconst man-search--reserved-sections '("id" "has" "section")
+  "Section names that cannot be used.
+
+`id' would collide with a record's identity and `has' and `section'
+with the two structural query prefixes, so a page whose heading
+normalises to one of these loses that section and nothing else.")
+
+(defvar-local man-search--query nil
+  "The query string this results buffer was produced for.")
+
+;;; Where the man pages are
+
+(defun man-search--roots ()
+  "Return the directories to look for man pages in."
+  (or man-search-roots (man-search--default-roots)))
+
+(defun man-search--default-roots ()
+  "Return the usual man page directories.
+
+MANPATH and GUIX_ENVIRONMENT are honoured, then manpath(1), then the
+usual system directories, so a `guix shell' profile announces its
+pages the same way it does to man itself."
+  (delete-dups
+   (delq nil
+         (append
+          (and (getenv "MANPATH")
+               (split-string (getenv "MANPATH") ":" t))
+          (and (getenv "GUIX_ENVIRONMENT")
+               (list (expand-file-name "share/man"
+                                       (getenv "GUIX_ENVIRONMENT"))))
+          (ignore-errors
+            (with-temp-buffer
+              (when (zerop (call-process "manpath" nil t nil))
+                (split-string (string-trim (buffer-string)) ":" t))))
+          (list "/usr/share/man"
+                "/usr/local/share/man"
+                (and (getenv "HOME")
+                     (expand-file-name ".guix-profile/share/man"
+                                       (getenv "HOME"))))))))
+
+(defun man-search--page-info (path)
+  "Return (NAME . SECTION) parsed from the file name of PATH, or nil.
+
+`pthread_create.3.gz' gives (\"pthread_create\" . \"3\")."
+  (let ((file (file-name-nondirectory path)))
+    (when (string-suffix-p ".gz" file)
+      (setq file (substring file 0 -3)))
+    (when (string-match "\\`\\(.+\\)\\.\\([0-9][a-zA-Z]*\\)\\'" file)
+      (cons (match-string 1 file) (match-string 2 file)))))
+
+(defun man-search--files (roots)
+  "Return the man page files under ROOTS, sorted.
+
+A man page is a file named `NAME.SECTION', where SECTION is a digit
+followed by optional letters, and the file may be compressed."
+  (let ((files nil))
+    (dolist (root roots)
+      (when (file-directory-p root)
+        (dolist (file (directory-files-recursively root "\\`[^.]" nil))
+          (when (and (file-regular-p file)
+                     (man-search--page-info file))
+            (push file files)))))
+    (sort (delete-dups files) #'string<)))
+
+;;; Rendering
+
+(defun man-search--deformat (string)
+  "Strip terminal escapes and backspace overstrikes from STRING.
+
+Man renders bold and underline as `X\\bX' or `_\\bX' overstrikes and
+colour as SGR escape sequences.  Both have to go before the text is
+indexed, and every offset in the database is an offset into the
+deformed text."
+  (replace-regexp-in-string
+   ".\b" ""
+   (replace-regexp-in-string "\e\\[[0-9;]*[A-Za-z]" "" string)))
+
+(defun man-search--render (path)
+  "Return the text of the man page at PATH, or nil if it cannot be read.
+
+The page is rendered by `man --nh -Tutf8 -l' at `man-search-width' and
+then deformed, so the result is plain text whose offsets are stable
+for a given width."
+  (when (executable-find "man")
+    (with-temp-buffer
+      (let ((process-environment
+             (cons (format "MANWIDTH=%d" man-search-width)
+                   process-environment))
+            (coding-system-for-read 'utf-8-unix))
+        (when (ignore-errors
+                (zerop (call-process "man" nil t nil
+                                     "--nh" "-Tutf8" "-l" path)))
+          (let ((text (man-search--deformat (buffer-string))))
+            (unless (string-empty-p (string-trim text))
+              text)))))))
+
+;;; Finding sections
+
+(defun man-search--lines (text)
+  "Return a list of (OFFSET . LINE) for the lines of TEXT."
+  (let ((offset 0)
+        (result nil))
+    (dolist (line (split-string text "\n"))
+      (push (cons offset line) result)
+      (setq offset (+ offset (length line) 1)))
+    (nreverse result)))
+
+(defun man-search--heading-p (line next-line)
+  "Non-nil if LINE is a section heading and NEXT-LINE begins its body.
+
+A heading is a line of capitals and spaces, followed by a non-blank
+indented line.  The caller checks that a blank line precedes it.  All
+three conditions together are what distinguishes a heading from a
+shouty sentence inside a paragraph."
+  (and (> (length line) 0)
+       (let ((c (aref line 0)))
+         (and (>= c ?A) (<= c ?Z)))
+       (null (string-match-p "[^A-Z ]" line))
+       next-line
+       (> (length next-line) 0)
+       (not (string-empty-p (string-trim next-line)))
+       (let ((c (aref next-line 0)))
+         (memq c '(?\s ?\t)))))
+
+(defun man-search--headings (text)
+  "Return a list of (HEADING . OFFSET) for the headings in TEXT."
+  (let ((result nil)
+        (prev-blank t)
+        (lines (man-search--lines text)))
+    (while (consp lines)
+      (let* ((this (car lines))
+             (next (car (cdr lines)))
+             (line (cdr this)))
+        (when (and prev-blank
+                   (man-search--heading-p line (cdr next)))
+          (push (cons line (car this)) result))
+        (setq prev-blank (string-empty-p (string-trim line)))
+        (setq lines (cdr lines))))
+    (nreverse result)))
+
+(defun man-search--normalize-section (heading)
+  "Turn HEADING into a field name: lowercase words joined by underscores.
+
+\"SEE ALSO\" becomes \"see_also\"."
+  (downcase (mapconcat #'identity
+                       (split-string heading "[^[:alnum:]]+" t)
+                       "_")))
+
+(defun man-search--sections (text headings)
+  "Return an alist of (NAME . BODY) for the sections of TEXT.
+
+HEADINGS is the result of `man-search--headings'.  A section runs from
+its heading to the next, and its body is the text after the heading
+line, so the heading itself is not part of the body."
+  (let ((result nil)
+        (n (length text)))
+    (while (consp headings)
+      (let* ((this (car headings))
+             (next (car (cdr headings)))
+             (start (cdr this))
+             (end (if next (cdr next) n))
+             (nl (string-match "\n" text start))
+             (body-start (if (and nl (< nl end)) (1+ nl) end))
+             (name (man-search--normalize-section (car this))))
+        (unless (or (string-empty-p name)
+                    (member name man-search--reserved-sections))
+          (push (cons name (substring text body-start end)) result))
+        (setq headings (cdr headings))))
+    (nreverse result)))
+
+(defun man-search--section-terms (section)
+  "Return the `section:' filter values for SECTION, a manual section.
+
+\"3p\" yields (\"3p\" \"3\"), so that `section:3' finds the pages of
+section 3 and its subsections alike."
+  (if (> (length section) 1)
+      (list section (substring section 0 1))
+    (list section)))
+
+;;; Records
+
+(defun man-search--parse (path)
+  "Return a record plist for the man page at PATH, or nil if it is not one.
+
+The record carries one key per section, named after the section, plus:
+
+  :id            PATH, the identity used for replacement and deletion
+  :man-text      the whole page, indexed unprefixed
+  :man-has       the section names present, for `has:'
+  :man-section   the manual section, for `section:'
+  :man-offsets   an alist of section name to character offset
+  :man-path      PATH, for display
+  :man-name      the page name, for display
+  :man-number    the manual section, for display"
+  (let ((info (man-search--page-info path)))
+    (when info
+      (let ((text (man-search--render path)))
+        (when text
+          (let* ((headings (man-search--headings text))
+                 (sections (man-search--sections text headings))
+                 (record (list :id path
+                               :man-text text
+                               :man-has (mapcar #'car sections)
+                               :man-section (man-search--section-terms (cdr info))
+                               :man-offsets
+                               (mapcar (lambda (h)
+                                         (cons (man-search--normalize-section
+                                                (car h))
+                                               (cdr h)))
+                                       headings)
+                               :man-path path
+                               :man-name (car info)
+                               :man-number (cdr info)
+                               :man-width man-search-width)))
+            (dolist (section sections)
+              (setq record (plist-put record
+                                      (intern (concat ":" (car section)))
+                                      (cdr section))))
+            record))))))
+
+(defun man-search--fields (sections)
+  "Return a field spec indexing SECTIONS, a list of section names.
+
+Each section gets a content prefix of its own, so `description:glob'
+searches within DESCRIPTION sections and leaves the rest of the page
+alone."
+  (append
+   (mapcar (lambda (name)
+             (list :name name
+                   :key name
+                   :prefix (concat "XS" name)
+                   :index 'text))
+           (seq-remove (lambda (name)
+                         (member name man-search--reserved-sections))
+                       (delete-dups (copy-sequence sections))))
+   '((:name "text" :key "man-text" :prefix "" :index text :stem t)
+     (:name "has" :key "man-has" :prefix "XH" :index exact :query filter)
+     (:name "section" :key "man-section" :prefix "XSEC"
+             :index exact :query filter))))
+
+;;; The update manifest
+;;
+;; What is already in the database, so `man-search-update' can tell which
+;; pages need reading again.  It lives in the database's metadata rather
+;; than a sidecar file, so there is nothing to keep in step with it.
+
+(defun man-search--serialize (object)
+  "Serialise OBJECT for storage, ignoring `print-length' and `print-level'."
+  (let ((print-length nil)
+        (print-level nil)
+        (print-circle nil))
+    (prin1-to-string object)))
+
+(defun man-search--manifest (db)
+  "Return DB's manifest: an alist of PATH to (MTIME SIZE SECTIONS)."
+  (let ((raw (xapian-metadata db man-search--manifest-key)))
+    (if raw (car (read-from-string raw)) nil)))
+
+(defun man-search--set-manifest (db manifest)
+  "Record MANIFEST in DB's metadata."
+  (xapian-set-metadata db man-search--manifest-key
+                       (man-search--serialize manifest)))
+
+(defun man-search--signature (path)
+  "Return (PATH MTIME SIZE) for PATH."
+  (let ((attributes (file-attributes path)))
+    (list path
+          (file-attribute-modification-time attributes)
+          (file-attribute-size attributes))))
+
+;;; Indexing
+
+(defun man-search--index-into (db paths)
+  "Index PATHS into DB and return the number of pages indexed.
+
+Every page is read before any is added, because the field spec has to
+name every section the pages use and cannot be written until they have
+all been seen."
+  (let ((records nil)
+        (sections nil)
+        (seen 0)
+        (total (length paths)))
+    (dolist (path paths)
+      (setq seen (1+ seen))
+      (when (zerop (% seen 25))
+        (message "Reading man pages: %d/%d" seen total))
+      (let ((record (man-search--parse path)))
+        (when record
+          (push record records)
+          (setq sections (append (plist-get record :man-has) sections)))))
+    (message "Reading man pages: %d/%d done" seen total)
+    (xapian-set-fields db (man-search--fields sections))
+    (dolist (record records)
+      (xapian-add db record))
+    (xapian-flush db)
+    (length records)))
+
+;;;###autoload
+(defun man-search-reindex ()
+  "Wipe and rebuild the man page index."
+  (interactive)
+  (when (file-exists-p man-search-database-directory)
+    (delete-directory man-search-database-directory t))
+  (setq man-search-db (xapian-open man-search-database-directory t))
+  (let* ((paths (man-search--files (man-search--roots)))
+         (count (man-search--index-into man-search-db paths)))
+    (man-search--set-manifest
+     man-search-db
+     (mapcar (lambda (path)
+               (let ((signature (man-search--signature path))
+                     (record (ignore-errors (man-search--parse path))))
+                 (cons path (list (nth 1 signature)
+                                  (nth 2 signature)
+                                  (and record (plist-get record :man-has))))))
+             paths))
+    (xapian-flush man-search-db)
+    (message "Indexed %d man pages (revision %d)"
+             count (xapian-revision man-search-db))))
+
+;;;###autoload
+(defun man-search-update ()
+  "Refresh the man page index, re-reading only the pages that changed.
+
+A page is re-read when its size or modification time differs from the
+manifest, and pages that are no longer present are deleted."
+  (interactive)
+  (unless (file-exists-p man-search-database-directory)
+    (user-error "No man page index yet; run M-x man-search-reindex"))
+  (let* ((db (man-search--db))
+         (old (man-search--manifest db))
+         (paths (man-search--files (man-search--roots)))
+         (sections nil)
+         (records nil)
+         (manifest nil)
+         (changed 0)
+         (kept 0))
+    (dolist (path paths)
+      (let* ((signature (man-search--signature path))
+             (mtime (nth 1 signature))
+             (size (nth 2 signature))
+             (previous (cdr (assoc path old))))
+        (if (and previous
+                 (equal (nth 0 previous) mtime)
+                 (equal (nth 1 previous) size))
+            ;; Unchanged: its documents stay as they are, but its
+            ;; sections still count towards the field spec.
+            (progn
+              (setq kept (1+ kept))
+              (setq sections (append (nth 2 previous) sections))
+              (push (cons path previous) manifest))
+          (let ((record (man-search--parse path)))
+            (when record
+              (setq changed (1+ changed))
+              (push record records)
+              (let ((has (plist-get record :man-has)))
+                (setq sections (append has sections))
+                (push (cons path (list mtime size has)) manifest)))))))
+    (xapian-set-fields db (man-search--fields sections))
+    (dolist (record records)
+      (xapian-add db record))
+    (xapian-flush db)
+    (let ((stale (seq-difference (xapian-ids db) (mapcar #'car manifest))))
+      (dolist (id stale)
+        (xapian-delete db id))
+      (when stale
+        (xapian-flush db))
+      (man-search--set-manifest db (nreverse manifest))
+      (xapian-flush db)
+      (message "Man index: %d re-read, %d unchanged, %d pruned"
+               changed kept (length stale)))))
+
+(defun man-search--db ()
+  "Return the search database, or signal if it has not been indexed."
+  (cond
+   (man-search-db man-search-db)
+   ((not (file-exists-p man-search-database-directory))
+    (user-error "No man page index yet; run M-x man-search-reindex"))
+   (t
+    (setq man-search-db (xapian-open man-search-database-directory t))
+    (when (zerop (xapian-doccount man-search-db))
+      (setq man-search-db nil)
+      (user-error "The man page index is empty; run M-x man-search-reindex"))
+    man-search-db)))
+
+;;; Searching
+
+;;;###autoload
+(defun man-search (query)
+  "Search the man pages for QUERY.
+
+QUERY is a Xapian query string.  A bare word searches the whole page.
+Each section heading also becomes a prefix, so `description:', `bugs:'
+and `see_also:' search within that section, and two more prefixes come
+from the page's structure:
+
+  has:      pages containing a section, e.g. `has:see_also'
+  section:  pages from a manual section, e.g. `section:3'
+
+Results are collected asynchronously into a buffer named from the
+database revision and the query.  Press \\[man-search-view-page] to
+open the page at the match, or \\[xapian-revert-search] to search
+again."
+  (interactive "sSearch man pages: ")
+  (let* ((db (man-search--db))
+         (buffer (xapian-search db query nil #'man-search-results-mode
+                                man-search-default-limit)))
+    (with-current-buffer buffer
+      (setq-local man-search--query query))
+    (pop-to-buffer buffer)))
+
+(defun man-search--query-words (query)
+  "Return the searchable words of QUERY, longest first.
+
+Field prefixes are stripped and the boolean operators dropped, so what
+is left is the words a reader would look for in the rendered page."
+  (let ((words nil))
+    (dolist (token (split-string query "[^[:alnum:]_'-]+" t))
+      (unless (member token '("AND" "OR" "NOT" "XOR" "NEAR"))
+        (let ((word (car (last (split-string token ":" t)))))
+          (when (and word (>= (length word) 2))
+            (push word words)))))
+    (sort (delete-dups words) (lambda (a b) (> (length a) (length b))))))
+
+(defun man-search--goto-match (query)
+  "Move point to the earliest match in the buffer of any word of QUERY."
+  (let ((best nil))
+    (save-excursion
+      (dolist (word (man-search--query-words query))
+        (goto-char (point-min))
+        (when (search-forward word nil t)
+          (let ((position (match-beginning 0)))
+            (when (or (not best) (< position best))
+              (setq best position))))))
+    (goto-char (or best (point-min)))))
+
+(defun man-search-view-page ()
+  "Display the man page of the result at point, positioned at the match.
+
+The page is rendered again at `man-search-width', so the text is the
+same text the offsets were taken from."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (result (seq-find (lambda (r) (equal (plist-get r :id) id))
+                           xapian-results)))
+    (unless result
+      (user-error "No man page on this line"))
+    (let* ((data (plist-get result :data))
+           (path (plist-get data :man-path))
+           (text (man-search--render path)))
+      (unless text
+        (user-error "Could not render %s" path))
+      (let ((buffer (get-buffer-create
+                     (format "*man: %s(%s)*"
+                             (plist-get data :man-name)
+                             (plist-get data :man-number)))))
+        (with-current-buffer buffer
+          (special-mode)
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (insert text)
+            (goto-char (point-min))
+            (man-search--goto-match (or man-search--query ""))))
+        (pop-to-buffer buffer)))))
+
+;;; Results buffer
+
+(defun man-search--entry (result)
+  "Turn RESULT into a `tabulated-list' entry."
+  (let ((data (plist-get result :data)))
+    (list (plist-get result :id)
+          (vector (format "%s(%s)"
+                          (or (plist-get data :man-name) "")
+                          (or (plist-get data :man-number) ""))
+                  (or (plist-get data :man-path) "")
+                  (format "%.2f" (plist-get result :score))))))
+
+(defun man-search-render ()
+  "Render `xapian-results' into the current buffer as a table."
+  (setq-local tabulated-list-format
+              [("Page" 30 t)
+               ("Path" 60 t)
+               ("Score" 7 t)])
+  (setq-local tabulated-list-entries
+              (mapcar #'man-search--entry xapian-results))
+  (tabulated-list-init-header)
+  (tabulated-list-print t))
+
+(defvar-keymap man-search-results-mode-map
+  :parent xapian-results-mode-map
+  "RET" #'man-search-view-page)
+
+(define-derived-mode man-search-results-mode xapian-results-mode "Man-Search"
+  "Major mode for `man-search' results.
+
+\\<man-search-results-mode-map>\\
+\\[man-search-view-page] opens the page at point.
+\\[xapian-revert-search] runs the search again from scratch."
+  (setq-local xapian-results-render-function #'man-search-render)
+  (setq-local header-line-format
+              '(:eval (format " Man search: %s " (or man-search--query "")))))
+
+(provide 'man-search)
+;;; man-search.el ends here
