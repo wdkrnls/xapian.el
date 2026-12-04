@@ -100,6 +100,16 @@ pages.  This is the Guile script's --lang argument."
 (defconst man-search--manifest-key "man-search.manifest"
   "Metadata key under which the update manifest is stored.")
 
+(defconst man-search--page-regexp
+  "\\`\\(.+\\)\\.\\([0-9][a-zA-Z]*\\)\\(?:\\.\\(?:gz\\|zst\\|bz2\\|xz\\|lzma\\|lz\\|Z\\)\\)?\\'"
+  "Regexp matching a man page file name.
+
+Group 1 is the page name and group 2 the manual section, a digit
+followed by optional letters, with an optional compression suffix after
+it.  The suffix cannot be assumed to be `.gz': Guix ships its pages
+zstd-compressed as `.zst', and a pattern that only allowed `.gz' would
+silently drop every page in a profile.")
+
 (defconst man-search--reserved-sections '("id" "has" "section")
   "Section names that cannot be used.
 
@@ -146,11 +156,10 @@ pages the same way it does to man itself."
 (defun man-search--page-info (path)
   "Return (NAME . SECTION) parsed from the file name of PATH, or nil.
 
-`pthread_create.3.gz' gives (\"pthread_create\" . \"3\")."
+`pthread_create.3.gz' gives (\"pthread_create\" . \"3\"), and so does
+`pthread_create.3.zst'."
   (let ((file (file-name-nondirectory path)))
-    (when (string-suffix-p ".gz" file)
-      (setq file (substring file 0 -3)))
-    (when (string-match "\\`\\(.+\\)\\.\\([0-9][a-zA-Z]*\\)\\'" file)
+    (when (string-match man-search--page-regexp file)
       (cons (match-string 1 file) (match-string 2 file)))))
 
 (defun man-search--find (root &optional name)
@@ -201,7 +210,8 @@ the language directories beside them are wanted too."
 (defun man-search--files-by-root (roots)
   "Return an alist of (ROOT . FILES) for the man pages under ROOTS.
 
-A page is a file in a wanted directory whose name is `NAME.SECTION'."
+A page is a file in a wanted directory whose name is `NAME.SECTION',
+with an optional compression suffix."
   (let ((result nil))
     (dolist (root roots)
       (let ((root (expand-file-name root))
@@ -248,7 +258,8 @@ deformed text."
 
 The page is rendered by `man --nh -Tutf8 -l' at `man-search-width' and
 then deformed, so the result is plain text whose offsets are stable for
-a given width.
+a given width.  Man decompresses the file itself, whatever compression
+suffix it carries, so `.zst' pages need no special handling here.
 
 Man's standard error is captured rather than left to leak into Emacs's,
 both because it would otherwise scribble over the display and because a
@@ -708,7 +719,8 @@ in order:
   - what `find' can see for PAGE under each root, which is where a
     symlinked or otherwise unreachable directory shows up;
   - for each file the scan did find, whether the index holds it,
-    whether it rendered, and whether WORD survives the rendering.
+    whether it rendered, and whether WORD survives the rendering, with
+    man's own error text when it did not render.
 
 Those are the three things that have to be true for a search to find
 the page, and the report says which one is false."
@@ -741,19 +753,22 @@ the page, and the report says which one is false."
                 (dolist (path found)
                   (insert (format "    %s\n" path)))
               (insert "    (nothing)\n"))))
-        (insert (format "\nWhat the scan kept, and what became of it:\n"))
+        (insert "\nWhat the scan kept, and what became of it:\n")
         (if (null scanned)
             (insert "  nothing\n")
           (dolist (path scanned)
+            (setq man-search--render-errors nil)
             (let* ((text (man-search--render path))
-                   (position (and text (string-match (regexp-quote word) text))))
+                   (position (and text (string-match (regexp-quote word) text)))
+                   (error (cdr (assoc path man-search--render-errors))))
               (insert (format "\n%s\n" path))
               (insert (format "  in index:      %s\n"
                               (cond ((null ids) "unknown, no index built")
                                     ((member path ids) "yes")
                                     (t "NO"))))
               (insert (format "  rendered:      %s\n"
-                              (if text "yes" "NO, man exited non-zero")))
+                              (if text "yes"
+                                (format "NO: %s" (or error "")))))
               (insert (format "  word in text:  %s\n"
                               (cond ((null text) "n/a")
                                     (position (format "yes, at offset %d" position))
