@@ -213,7 +213,9 @@ label seen wins, which is the one from the earliest root."
   "Return the Info file for TARGET under ROOTS, or nil.
 
 Info looks for TARGET.info, optionally compressed, in each directory on
-the search path, so that is what this looks for too."
+the search path, so that is what this looks for too.  A manual whose
+file is not named after its target resolves to nil, which only costs a
+little work: it is re-read on every update instead of being skipped."
   (let ((found nil))
     (dolist (root roots)
       (dolist (suffix info-search--manual-suffixes)
@@ -419,8 +421,11 @@ manual.  Each node is a plist with :name, :parent, :text, :number,
                       :title (nth 1 heading)
                       :body (car parts)
                       :menus (cdr parts))
-                result)))
-      (setq start limit))
+                result))
+        ;; Advance to the next node, which is where the next header
+        ;; began.  This has to happen inside the `let*': `limit' is
+        ;; bound there and nowhere else.
+        (setq start limit)))
     (nreverse result)))
 
 (defun info-search--lineage (index name)
@@ -465,7 +470,8 @@ The target is the name an Info reader accepts, `(eintr)' rather than
 \"Emacs Lisp Intro\"; the label is what the dir menu calls it; the leaf
 is the target's last path component; and the stripped form is the target
 with its language suffix removed, so `manual:abs_integrate' finds
-`abs_integrate.es'."
+`abs_integrate.es'.  Indexing the label is what makes `manual:Emacs Lisp
+Intro' work even though no Info reader would accept that name."
   (delete-dups
    (list target label
          (file-name-nondirectory target)
@@ -515,10 +521,17 @@ LABEL is the manual's dir label and TARGET the name Info accepts."
 ;;
 ;; The four fields with an empty prefix are not queryable by name; the
 ;; module never registers a prefix for them.  They exist because a
-;; document can only be indexed from the plist it is given, so the keys
-;; a bare word should search have to be named in the spec somewhere.  Two
-;; of them read the same keys as the `body:' and `menu:' fields, so those
+;; document can only be indexed from the plist it is given, so the keys a
+;; bare word should search have to be named in the spec somewhere.  Two of
+;; them read the same keys as the `body:' and `menu:' fields, so those
 ;; values are stored once and indexed twice.
+;;
+;; `title:' is an exact alias for `node:' -- both register the prefix XN --
+;; and for that to be true of the *index* as well as the query, both fields
+;; read `:node'.  The cost is that each ancestor's name and title are
+;; indexed under XN twice.  They are a handful of words per ancestor
+;; against a body of hundreds, so the duplication is not worth a special
+;; case; but it is why the two entries look redundant.
 
 (defconst info-search-fields
   '((:name "manual" :key "manual" :prefix "XM" :index text)
@@ -528,14 +541,16 @@ LABEL is the manual's dir label and TARGET the name Info accepts."
     (:name "section" :key "chapter" :prefix "XC" :index text)
     (:name "menu" :key "menu" :prefix "XE" :index text)
     (:name "body" :key "body" :prefix "XB" :index text)
-    (:name "info-name" :key "info-name" :prefix "" :index text :stem t)
-    (:name "info-title" :key "info-title" :prefix "" :index text :stem t)
-    (:name "body-text" :key "body" :prefix "" :index text :stem t)
-    (:name "menu-text" :key "menu" :prefix "" :index text :stem t))
+    (:name "info-name" :key "info-name" :prefix "" :index text)
+    (:name "info-title" :key "info-title" :prefix "" :index text)
+    (:name "body-text" :key "body" :prefix "" :index text)
+    (:name "menu-text" :key "menu" :prefix "" :index text))
   "Field spec for the Info index.
 
 `title:' is an alias for `node:', and `section:' for `chapter:'; both
-pairs read the same key, so the alias is exact rather than approximate.")
+pairs read the same key, so the alias is exact rather than approximate.
+Nothing sets `:stem', which the module ignores in any case: text fields
+are stemmed when their prefix is empty and left alone when it is not.")
 
 ;;; The update manifest
 ;;
@@ -597,28 +612,34 @@ Returns the number of nodes indexed."
     (delete-directory info-search-database-directory t))
   (setq info-search-db (xapian-open info-search-database-directory t))
   (xapian-set-fields info-search-db info-search-fields)
-  (let ((roots (info-search--roots))
-        (manuals (info-search--manuals (info-search--roots)))
-        (nodes 0)
-        (seen 0)
-        (total 0)
-        (start (float-time))
-        (manifest nil))
+  (let* ((roots (info-search--roots))
+         (manuals (info-search--manuals roots))
+         (nodes 0)
+         (seen 0)
+         (total (length manuals))
+         (start (float-time))
+         (manifest nil))
     (setq info-search--render-errors nil)
-    (setq total (length manuals))
     (dolist (entry manuals)
       (setq seen (1+ seen))
       (let ((label (car entry))
             (target (cdr entry)))
         (message "Reading Info manuals: %d/%d (%s)" seen total target)
         (let ((text (info-search--render-entry label target)))
-          (if (null text)
-              (push (cons target "") info-search--render-errors)
-            (setq nodes (+ nodes (info-search--index-manual
-                                  info-search-db label target text)))
-            (push (cons target (info-search--signature
-                                (info-search--manual-file target roots)))
-                  manifest)))))
+          (cond
+           ((null text)
+            (push (cons target "info produced nothing")
+                  info-search--render-errors))
+           (t
+            (let ((count (info-search--index-manual
+                          info-search-db label target text)))
+              (if (zerop count)
+                  (push (cons target "no nodes found")
+                        info-search--render-errors)
+                (setq nodes (+ nodes count))
+                (push (cons target (info-search--signature
+                                    (info-search--manual-file target roots)))
+                      manifest))))))))
     (info-search--set-manifest info-search-db (nreverse manifest))
     (xapian-flush info-search-db)
     (info-search--report nodes (length manifest) (- (float-time) start))))
@@ -629,9 +650,10 @@ Returns the number of nodes indexed."
     (if (zerop errors)
         (message "Info index: %d node(s) from %d manual(s) in %.0fs"
                  nodes manuals elapsed)
-      (message "Info index: %d node(s) from %d manual(s) in %.0fs; %d manual(s) could not be read, first: %s"
+      (message "Info index: %d node(s) from %d manual(s) in %.0fs; %d could not be read, first: %s %s"
                nodes manuals elapsed errors
-               (car (car info-search--render-errors))))))
+               (car (car info-search--render-errors))
+               (cdr (car info-search--render-errors))))))
 
 ;;;###autoload
 (defun info-search-update ()
@@ -666,7 +688,8 @@ disappeared are removed from the index."
               (push (cons target previous) manifest))
           (let ((text (info-search--render-entry label target)))
             (if (null text)
-                (push (cons target "") info-search--render-errors)
+                (push (cons target "info produced nothing")
+                      info-search--render-errors)
               ;; Drop this manual's old nodes before re-adding them,
               ;; since a node that has gone would otherwise linger.
               (dolist (id (gethash target existing))
@@ -787,12 +810,15 @@ the head of the text is shown instead."
         (title (plist-get data :info-title))
         (body (plist-get data :body))
         (menus (plist-get data :menu)))
-    (mapconcat (lambda (part) (if (string-empty-p part) "" part))
-               (list (format "Node: %s" (or name ""))
-                     (if title (format "\n%s\n%s\n" title (make-string 40 ?*)) "")
-                     (or body "")
-                     (or menus ""))
-               "\n")))
+    (concat (format "Node: %s\n" (or name ""))
+            (if (and title (not (string-empty-p title)))
+                (format "\n%s\n%s\n" title (make-string (length title) ?*))
+              "")
+            "\n"
+            (or body "")
+            (if (and menus (not (string-empty-p menus)))
+                (format "\n%s\n" menus)
+              ""))))
 
 (defun info-search--goto-match (query)
   "Move point to the earliest match in the buffer of any word of QUERY."
@@ -845,6 +871,7 @@ contains WORD.  Those are the things that have to be true for a search
 to find the node, and the report says which one is false."
   (interactive "sManual: \nsWord to look for: ")
   (let* ((roots (info-search--roots))
+         (entries (apply #'append (mapcar #'info-search--dir-entries roots)))
          (buffer (get-buffer-create "*info-search-inspect*")))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
@@ -857,54 +884,47 @@ to find the node, and the report says which one is false."
           (insert (format "  %-52s %d\n" root
                           (length (info-search--dir-entries root)))))
         (insert (format "\nWhat the dir files say about %s:\n" manual))
-        (let ((entries (seq-filter
-                        (lambda (entry)
-                          (or (equal (car entry) manual)
-                              (equal (cdr entry) manual)))
-                        (apply #'append
-                               (mapcar #'info-search--dir-entries roots)))))
-          (if entries
-              (dolist (entry entries)
-                (insert (format "  label %s, target %s\n" (car entry) (cdr entry))))
+        (let ((found (seq-filter
+                      (lambda (entry)
+                        (or (equal (car entry) manual)
+                            (equal (cdr entry) manual)))
+                      entries)))
+          (if found
+              (dolist (entry found)
+                (insert (format "  label %s, target %s\n"
+                                (car entry) (cdr entry))))
             (insert "  nothing\n")))
         (insert "\nThe file Info resolves it to, and what rendering gives:\n")
-        (let ((file (info-search--manual-file manual roots)))
-          (insert (format "  file:          %s\n" (or file "not found")))
-          (setq info-search--render-errors nil)
-          (let ((text (info-search--render manual)))
-            (if (null text)
-                (insert (format "  rendered:      NO: %s\n"
-                                (or (cdr (assoc manual info-search--render-errors))
-                                    "")))
-              (let* ((label (or (car (rassoc manual
-                                             (apply #'append
-                                                    (mapcar #'info-search--dir-entries
-                                                            roots))))
-                                manual))
-                     (nodes (info-search--nodes text label manual))
-                     (hit (seq-find (lambda (node)
-                                      (string-match-p (regexp-quote word)
-                                                      (plist-get node :text)))
-                                    nodes)))
-                (insert (format "  rendered:      yes, %d node(s)\n"
-                                (length nodes)))
-                (insert (format "  word appears:  %s\n"
-                                (if hit
-                                    (format "yes, in node \"%s\""
-                                            (plist-get hit :name))
-                                  "NO")))
-                (when hit
+        (insert (format "  file:          %s\n"
+                        (or (info-search--manual-file manual roots) "not found")))
+        (setq info-search--render-errors nil)
+        (let ((text (info-search--render manual)))
+          (if (null text)
+              (insert "  rendered:      NO, info produced nothing\n")
+            (let* ((label (or (car (rassoc manual entries)) manual))
+                   (nodes (info-search--nodes text label manual))
+                   (hit (seq-find (lambda (node)
+                                    (string-match-p (regexp-quote word)
+                                                    (plist-get node :text)))
+                                  nodes)))
+              (insert (format "  rendered:      yes, %d node(s)\n"
+                              (length nodes)))
+              (insert (format "  word appears:  %s\n"
+                              (if hit
+                                  (format "yes, in node \"%s\""
+                                          (plist-get hit :name))
+                                "NO")))
+              (when hit
+                (let* ((node-text (plist-get hit :text))
+                       (position (string-match (regexp-quote word) node-text)))
                   (insert (format "  context:       ...%s...\n"
                                   (info-search--flatten
-                                   (let* ((text (plist-get hit :text))
-                                          (position (string-match (regexp-quote word)
-                                                                  text)))
-                                     (substring text
-                                                (max 0 (- position 30))
-                                                (min (length text)
-                                                     (+ position 60)))))))))))))
+                                   (substring node-text
+                                              (max 0 (- position 30))
+                                              (min (length node-text)
+                                                   (+ position 60)))))))))))
         (special-mode))
-      (display-buffer buffer)))
+      (display-buffer buffer))))
 
 ;;; Results buffer
 
