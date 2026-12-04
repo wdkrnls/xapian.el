@@ -31,16 +31,17 @@
 ;; result opens the page at the match, and `g' runs the search again.
 ;;
 ;; Reading every page means running `man' once per page, which is the
-;; slow part of a reindex, and a full reindex holds the parsed pages in
-;; memory while it collects the set of section names.  `man-search-update'
-;; avoids both for pages whose size and modification time have not
-;; changed.
+;; slow part of a reindex.  `man-search-update' avoids it for pages whose
+;; size and modification time have not changed.  A page that cannot be
+;; read is reported rather than skipped silently, and is left out of the
+;; manifest so a later update tries it again.
 
 ;;; Code:
 
 (require 'xapian)
 (require 'tabulated-list)
 (require 'seq)
+(require 'shell)
 (require 'subr-x)
 
 (defgroup man-search nil
@@ -81,6 +82,9 @@ Nil means `man-search--default-roots'."
 `id' would collide with a record's identity and `has' and `section'
 with the two structural query prefixes, so a page whose heading
 normalises to one of these loses that section and nothing else.")
+
+(defvar man-search--render-errors nil
+  "Failures from the last indexing run, as (PATH . MESSAGE) conses.")
 
 (defvar-local man-search--query nil
   "The query string this results buffer was produced for.")
@@ -141,6 +145,13 @@ followed by optional letters, and the file may be compressed."
 
 ;;; Rendering
 
+(defun man-search--read-file (file)
+  "Return the contents of FILE as a trimmed string, or nil."
+  (when (file-exists-p file)
+    (with-temp-buffer
+      (insert-file-contents file)
+      (string-trim (buffer-string)))))
+
 (defun man-search--deformat (string)
   "Strip terminal escapes and backspace overstrikes from STRING.
 
@@ -156,20 +167,35 @@ deformed text."
   "Return the text of the man page at PATH, or nil if it cannot be read.
 
 The page is rendered by `man --nh -Tutf8 -l' at `man-search-width' and
-then deformed, so the result is plain text whose offsets are stable
-for a given width."
+then deformed, so the result is plain text whose offsets are stable for
+a given width.
+
+Man's standard error is captured rather than left to leak into Emacs's,
+both because it would otherwise scribble over the display and because a
+page that fails to render is recorded in `man-search--render-errors'
+instead of being skipped without trace."
   (when (executable-find "man")
-    (with-temp-buffer
-      (let ((process-environment
-             (cons (format "MANWIDTH=%d" man-search-width)
-                   process-environment))
-            (coding-system-for-read 'utf-8-unix))
-        (when (ignore-errors
-                (zerop (call-process "man" nil t nil
-                                     "--nh" "-Tutf8" "-l" path)))
-          (let ((text (man-search--deformat (buffer-string))))
-            (unless (string-empty-p (string-trim text))
-              text)))))))
+    (let ((errfile (make-temp-file "man-search-err-"))
+          (result nil))
+      (unwind-protect
+          (with-temp-buffer
+            (let ((process-environment
+                   (cons (format "MANWIDTH=%d" man-search-width)
+                         process-environment))
+                  (coding-system-for-read 'utf-8-unix)
+                  (status (call-process
+                           shell-file-name nil t nil shell-command-switch
+                           (format "man --nh -Tutf8 -l %s 2>%s"
+                                   (shell-quote-argument path)
+                                   (shell-quote-argument errfile)))))
+              (if (and (integerp status) (zerop status))
+                  (let ((text (man-search--deformat (buffer-string))))
+                    (unless (string-empty-p (string-trim text))
+                      (setq result text)))
+                (push (cons path (or (man-search--read-file errfile) ""))
+                      man-search--render-errors))))
+        (ignore-errors (delete-file errfile)))
+      result)))
 
 ;;; Finding sections
 
@@ -319,7 +345,8 @@ alone."
 ;;
 ;; What is already in the database, so `man-search-update' can tell which
 ;; pages need reading again.  It lives in the database's metadata rather
-;; than a sidecar file, so there is nothing to keep in step with it.
+;; than a sidecar file, so there is nothing to keep in step with it.  An
+;; entry is (PATH . (MTIME SIZE SECTIONS)).
 
 (defun man-search--serialize (object)
   "Serialise OBJECT for storage, ignoring `print-length' and `print-level'."
@@ -339,38 +366,59 @@ alone."
                        (man-search--serialize manifest)))
 
 (defun man-search--signature (path)
-  "Return (PATH MTIME SIZE) for PATH."
+  "Return (MTIME SIZE) for PATH."
   (let ((attributes (file-attributes path)))
-    (list path
-          (file-attribute-modification-time attributes)
+    (list (file-attribute-modification-time attributes)
           (file-attribute-size attributes))))
+
+(defun man-search--entry (path sections)
+  "Return a manifest entry for PATH carrying SECTIONS."
+  (let ((signature (man-search--signature path)))
+    (cons path (list (nth 0 signature) (nth 1 signature) sections))))
 
 ;;; Indexing
 
 (defun man-search--index-into (db paths)
-  "Index PATHS into DB and return the number of pages indexed.
+  "Read PATHS, index them into DB, and return a manifest.
 
 Every page is read before any is added, because the field spec has to
 name every section the pages use and cannot be written until they have
-all been seen."
-  (let ((records nil)
+all been seen.  A page that cannot be read is recorded in
+`man-search--render-errors' and left out of the manifest, so a later
+update tries it again."
+  (let ((entries nil)
         (sections nil)
+        (records nil)
         (seen 0)
         (total (length paths)))
+    (setq man-search--render-errors nil)
     (dolist (path paths)
       (setq seen (1+ seen))
       (when (zerop (% seen 25))
         (message "Reading man pages: %d/%d" seen total))
       (let ((record (man-search--parse path)))
         (when record
-          (push record records)
-          (setq sections (append (plist-get record :man-has) sections)))))
+          (let ((has (plist-get record :man-has)))
+            (push (man-search--entry path has) entries)
+            (setq sections (append has sections)))
+          (push record records))))
     (message "Reading man pages: %d/%d done" seen total)
     (xapian-set-fields db (man-search--fields sections))
-    (dolist (record records)
+    (dolist (record (nreverse records))
       (xapian-add db record))
     (xapian-flush db)
-    (length records)))
+    (nreverse entries)))
+
+(defun man-search--report (count elapsed)
+  "Message a summary of an indexing run of COUNT pages in ELAPSED seconds."
+  (if man-search--render-errors
+      (message "Man index: %d page(s) indexed in %.0fs; %d could not be read, first: %s %s"
+               count elapsed
+               (length man-search--render-errors)
+               (car (car man-search--render-errors))
+               (cdr (car man-search--render-errors)))
+    (message "Man index: %d page(s) indexed in %.0fs"
+             count elapsed)))
 
 ;;;###autoload
 (defun man-search-reindex ()
@@ -380,19 +428,11 @@ all been seen."
     (delete-directory man-search-database-directory t))
   (setq man-search-db (xapian-open man-search-database-directory t))
   (let* ((paths (man-search--files (man-search--roots)))
-         (count (man-search--index-into man-search-db paths)))
-    (man-search--set-manifest
-     man-search-db
-     (mapcar (lambda (path)
-               (let ((signature (man-search--signature path))
-                     (record (ignore-errors (man-search--parse path))))
-                 (cons path (list (nth 1 signature)
-                                  (nth 2 signature)
-                                  (and record (plist-get record :man-has))))))
-             paths))
+         (start (float-time))
+         (entries (man-search--index-into man-search-db paths)))
+    (man-search--set-manifest man-search-db entries)
     (xapian-flush man-search-db)
-    (message "Indexed %d man pages (revision %d)"
-             count (xapian-revision man-search-db))))
+    (man-search--report (length entries) (- (float-time) start))))
 
 ;;;###autoload
 (defun man-search-update ()
@@ -408,43 +448,43 @@ manifest, and pages that are no longer present are deleted."
          (paths (man-search--files (man-search--roots)))
          (sections nil)
          (records nil)
-         (manifest nil)
+         (entries nil)
          (changed 0)
-         (kept 0))
+         (kept 0)
+         (start (float-time)))
+    (setq man-search--render-errors nil)
     (dolist (path paths)
       (let* ((signature (man-search--signature path))
-             (mtime (nth 1 signature))
-             (size (nth 2 signature))
              (previous (cdr (assoc path old))))
         (if (and previous
-                 (equal (nth 0 previous) mtime)
-                 (equal (nth 1 previous) size))
+                 (equal (nth 0 previous) (nth 0 signature))
+                 (equal (nth 1 previous) (nth 1 signature)))
             ;; Unchanged: its documents stay as they are, but its
             ;; sections still count towards the field spec.
             (progn
               (setq kept (1+ kept))
               (setq sections (append (nth 2 previous) sections))
-              (push (cons path previous) manifest))
+              (push (cons path previous) entries))
           (let ((record (man-search--parse path)))
             (when record
               (setq changed (1+ changed))
-              (push record records)
               (let ((has (plist-get record :man-has)))
                 (setq sections (append has sections))
-                (push (cons path (list mtime size has)) manifest)))))))
+                (push (man-search--entry path has) entries))
+              (push record records))))))
     (xapian-set-fields db (man-search--fields sections))
-    (dolist (record records)
+    (dolist (record (nreverse records))
       (xapian-add db record))
     (xapian-flush db)
-    (let ((stale (seq-difference (xapian-ids db) (mapcar #'car manifest))))
+    (let ((stale (seq-difference (xapian-ids db) (mapcar #'car entries))))
       (dolist (id stale)
         (xapian-delete db id))
       (when stale
         (xapian-flush db))
-      (man-search--set-manifest db (nreverse manifest))
+      (man-search--set-manifest db (nreverse entries))
       (xapian-flush db)
-      (message "Man index: %d re-read, %d unchanged, %d pruned"
-               changed kept (length stale)))))
+      (message "Man index: %d re-read, %d unchanged, %d pruned in %.0fs"
+               changed kept (length stale) (- (float-time) start)))))
 
 (defun man-search--db ()
   "Return the search database, or signal if it has not been indexed."
@@ -541,7 +581,7 @@ same text the offsets were taken from."
 
 ;;; Results buffer
 
-(defun man-search--entry (result)
+(defun man-search--entry-row (result)
   "Turn RESULT into a `tabulated-list' entry."
   (let ((data (plist-get result :data)))
     (list (plist-get result :id)
@@ -558,7 +598,7 @@ same text the offsets were taken from."
                ("Path" 60 t)
                ("Score" 7 t)])
   (setq-local tabulated-list-entries
-              (mapcar #'man-search--entry xapian-results))
+              (mapcar #'man-search--entry-row xapian-results))
   (tabulated-list-init-header)
   (tabulated-list-print t))
 
