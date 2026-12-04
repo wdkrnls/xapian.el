@@ -611,7 +611,7 @@ again."
   (interactive "sSearch man pages: ")
   (let* ((db (man-search--db))
          (buffer (xapian-search db query nil #'man-search-results-mode
-                                man-search-default-limit)))
+                                man-search-default-limit nil "man-search")))
     (with-current-buffer buffer
       (setq-local man-search--query query))
     (pop-to-buffer buffer)))

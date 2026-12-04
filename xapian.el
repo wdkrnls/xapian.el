@@ -34,8 +34,11 @@
 ;; The whole plist is stored verbatim and returned under :data.
 ;;
 ;; Searches are asynchronous.  Each (database, revision, query, sort)
-;; tuple maps to one buffer, named from a hash of all four.  The
-;; searches made this session are listed by `xapian-search-history'.
+;; tuple maps to one buffer, named after the tool that made the search,
+;; so a man page search lands in `*man-search:1a2b3c4d*' and an Info
+;; search in `*info-search:5e6f7a8b*'.  Repeating a search returns the
+;; existing buffer; pass FORCE to run it again.  Every search made in a
+;; session is listed by `xapian-search-history', whatever tool made it.
 ;;
 ;; This file is backed by a C++ dynamic module.  `xapian-module.cc' and
 ;; the `Makefile' are expected alongside it, and the module is compiled
@@ -77,7 +80,11 @@
 `text' is the unprefixed free-text field, queried with bare words.")
 
 (defvar xapian--databases (make-hash-table :test #'eq)
-  "Map of open database handles to the path they were opened from.")
+  "Map of open database handles to the path they were opened from.
+
+Used only to give a search a readable database name in
+`xapian-search-history'; a handle that is missing from it is named by
+its UUID instead.")
 
 (defvar-local xapian-database nil
   "The database this buffer's results came from.")
@@ -365,6 +372,10 @@ one end rather than scattering."
    (t (error "Invalid Xapian sort spec: %S" sort))))
 
 ;;; Search history
+;;
+;; Every search made this session, whatever tool made it.  The list is
+;; in memory only: it is a record of what you did, not of what is in any
+;; database, so it does not outlive Emacs.
 
 (defconst xapian-searches-buffer-name "*xapian-searches*"
   "Name of the buffer listing this session's Xapian searches.")
@@ -372,10 +383,10 @@ one end rather than scattering."
 (defvar xapian--search-history nil
   "Searches performed this session, most recent first.
 
-Each entry is a plist with :query, :database, :sort, :key, :buffer
-and :time.  Entries are keyed by :key, so repeating a search moves its
-entry to the front rather than adding a duplicate.  Display the list
-with \\[xapian-search-history].")
+Each entry is a plist with :query, :name, :database, :sort, :key,
+:buffer and :time.  Entries are keyed by :key, so repeating a search
+moves its entry to the front rather than adding a duplicate.  Display
+the list with \\[xapian-search-history].")
 
 (defun xapian-searches--entries ()
   "Return `tabulated-list-entries' for `xapian--search-history'."
@@ -383,6 +394,7 @@ with \\[xapian-search-history].")
             (let ((key (plist-get entry :key)))
               (list key
                     (vector (or (plist-get entry :query) "")
+                            (or (plist-get entry :name) "")
                             (or (plist-get entry :database) "")
                             (substring key 0 8)))))
           xapian--search-history))
@@ -393,7 +405,7 @@ with \\[xapian-search-history].")
   (tabulated-list-print t))
 
 (defun xapian-searches-visit ()
-  "Show the results buffer for the search on the current line."
+  "Show the results buffer of the search on the current line."
   (interactive)
   (let* ((key (tabulated-list-get-id))
          (entry (cl-find key xapian--search-history
@@ -416,10 +428,15 @@ with \\[xapian-search-history].")
 
 \\<xapian-searches-mode-map>\\
 \\[xapian-searches-visit] shows the results buffer for the search at point.
-\\[xapian-searches-refresh] refreshes the list."
+\\[xapian-searches-refresh] refreshes the list.
+
+The Hash column is the same eight characters that name the search's
+results buffer, so `*man-search:1a2b3c4d*' is the search whose hash
+reads `1a2b3c4d' here."
   (setq tabulated-list-format
         [("Query" 40 t)
-         ("Database" 30 t)
+         ("Tool" 14 t)
+         ("Database" 40 t)
          ("Hash" 8 t)])
   (setq-local revert-buffer-function #'xapian-searches-refresh)
   (tabulated-list-init-header)
@@ -429,17 +446,21 @@ with \\[xapian-search-history].")
 (defun xapian-search-history ()
   "Display the Xapian searches performed in this session.
 
-The list is refreshed as new searches are made.  The Hash column is
-the same eight characters that name the search's results buffer."
+This lists every search, whichever tool made it, most recent first.
+The list refreshes itself as new searches are made."
   (interactive)
   (let ((buffer (get-buffer-create xapian-searches-buffer-name)))
     (with-current-buffer buffer
       (xapian-searches-mode))
     (pop-to-buffer buffer)))
 
-(defun xapian--record-search (db query sort key buffer)
-  "Note that QUERY was searched against DB, producing BUFFER."
+(defun xapian--record-search (db query sort name key buffer)
+  "Note that QUERY was searched against DB, producing BUFFER.
+
+NAME is the tool that made the search, used both for the results
+buffer's name and for the history's Tool column."
   (let ((entry (list :query query
+                     :name name
                      :database (or (gethash db xapian--databases)
                                    (ignore-errors (xapian-uuid db))
                                    "")
@@ -506,27 +527,35 @@ the same eight characters that name the search's results buffer."
     (xapian--restart (or xapian-limit xapian-default-limit))))
 
 ;;;###autoload
-(defun xapian-search (db query &optional force mode limit sort)
+(defun xapian-search (db query &optional force mode limit sort name)
   "Search DB for QUERY, returning the results buffer.
 
 QUERY is a Xapian query string; DB's field spec decides which prefixes
-it understands.  The buffer is named from a hash of the database's
-UUID, its revision, QUERY and SORT, so the same search always lands in
-the same buffer and a reindex invalidates stale ones.  If that buffer
-already exists it is returned unchanged; pass FORCE non-nil to clear it
-and run the search again.
+it understands.  The buffer is named from NAME, which defaults to
+\"xapian\", and a hash of the database's UUID, its revision, QUERY and
+SORT.  Pass the name of the tool making the search -- \"man-search\",
+\"info-search\" -- so its buffers are recognisable and do not collide
+with another tool's.  The same search always lands in the same buffer,
+and a reindex invalidates stale ones.
+
+If the buffer already exists it is returned unchanged; pass FORCE
+non-nil to clear it and run the search again.
 
 MODE, if given, is the major mode to use for a newly created buffer.
 LIMIT defaults to `xapian-default-limit'.  SORT is a sort spec; see
 `xapian--sort-args'.  It needs a value slot, which a field declares
-with :slot."
+with :slot.
+
+Every search made is recorded, and `xapian-search-history' lists them
+all together, whichever tool made them."
   (xapian--ensure-module)
-  (let* ((key (xapian--search-key db query sort))
-         (name (format "*xapian:%s*" (substring key 0 8))))
-    (xapian--record-search db query sort key name)
-    (if (and (not force) (get-buffer name))
-        (get-buffer name)
-      (let ((buf (get-buffer-create name)))
+  (let* ((name (or name "xapian"))
+         (key (xapian--search-key db query sort))
+         (buffer-name (format "*%s:%s*" name (substring key 0 8))))
+    (xapian--record-search db query sort name key buffer-name)
+    (if (and (not force) (get-buffer buffer-name))
+        (get-buffer buffer-name)
+      (let ((buf (get-buffer-create buffer-name)))
         (with-current-buffer buf
           ;; Establish the major mode first: `define-derived-mode'
           ;; kills buffer-local variables, so the setqs must follow.

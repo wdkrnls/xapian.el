@@ -803,7 +803,7 @@ open the node in Info, or \\[xapian-revert-search] to search again."
   (interactive "sSearch Info: ")
   (let* ((db (info-search--db))
          (buffer (xapian-search db query nil #'info-search-results-mode
-                                info-search-default-limit)))
+                                info-search-default-limit nil "info-search")))
     (with-current-buffer buffer
       (setq-local info-search--query query))
     (pop-to-buffer buffer)))
