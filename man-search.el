@@ -26,9 +26,12 @@
 ;;   M-x man-search-reindex   build the index from scratch
 ;;   M-x man-search-update    re-read only the pages that changed
 ;;   M-x man-search           search it
+;;   M-x man-search-inspect   explain why a page does or does not match
 ;;
-;; Searching puts results in a `tabulated-list-mode' buffer.  `RET' on a
-;; result opens the page at the match, and `g' runs the search again.
+;; Searching puts results in a `tabulated-list-mode' buffer showing the
+;; page, its path, its score and a snippet of the matched text.  `RET'
+;; on a result opens the page at the match, and `g' runs the search
+;; again.
 ;;
 ;; Reading every page means running `man' once per page, which is the
 ;; slow part of a reindex.  `man-search-update' avoids it for pages whose
@@ -68,6 +71,10 @@ Nil means `man-search--default-roots'."
 
 (defcustom man-search-default-limit 200
   "Maximum number of search results to retrieve."
+  :type 'natnum)
+
+(defcustom man-search-snippet-width 60
+  "Width of the match snippet shown in the results buffer."
   :type 'natnum)
 
 (defvar man-search-db nil
@@ -538,6 +545,41 @@ is left is the words a reader would look for in the rendered page."
             (push word words)))))
     (sort (delete-dups words) (lambda (a b) (> (length a) (length b))))))
 
+(defun man-search--flatten (string)
+  "Collapse runs of whitespace in STRING to single spaces."
+  (string-trim (replace-regexp-in-string "[ \t\n\r]+" " " string)))
+
+(defun man-search--snippet (text words width)
+  "Return a WIDTH-character snippet of TEXT around the first match of WORDS.
+
+WORDS is a list of candidate words, longest first.  Each is tried as
+written and then as successively shorter prefixes, since the term that
+matched may be a stem of the word typed, and a stemmed match leaves no
+literal occurrence to find.  When nothing matches literally, the head of
+the page is shown instead."
+  (if (or (null text) (null words))
+      ""
+    (let ((position nil))
+      (dolist (word words)
+        (unless position
+          (let ((n (length word))
+                (candidates nil))
+            (push word candidates)
+            (when (> n 6) (push (substring word 0 6) candidates))
+            (when (> n 5) (push (substring word 0 5) candidates))
+            (dolist (candidate candidates)
+              (unless position
+                (when (string-match (regexp-quote candidate) text)
+                  (setq position (match-beginning 0))))))))
+      (if (null position)
+          (man-search--flatten (substring text 0 (min width (length text))))
+        (let* ((half (/ width 2))
+               (start (max 0 (- position half)))
+               (end (min (length text) (+ start width))))
+          (concat (if (> start 0) "..." "")
+                  (man-search--flatten (substring text start end))
+                  (if (< end (length text)) "..." "")))))))
+
 (defun man-search--goto-match (query)
   "Move point to the earliest match in the buffer of any word of QUERY."
   (let ((best nil))
@@ -579,26 +621,85 @@ same text the offsets were taken from."
             (man-search--goto-match (or man-search--query ""))))
         (pop-to-buffer buffer)))))
 
+;;; Explaining a page's presence or absence
+
+;;;###autoload
+(defun man-search-inspect (page word)
+  "Report how PAGE is indexed, and whether WORD survives its rendering.
+
+PAGE is a man page name such as \"emacsclient\".  For each file found,
+this reports the path, whether the index holds it, and whether WORD
+appears in the page's rendered text -- the three things that have to be
+true for a search to find it.
+
+A word present in the rendered text but absent from the index points at
+indexing; a word absent from the rendered text points at rendering, and
+a page missing from the index entirely points at the file search."
+  (interactive "sMan page: \nsWord to look for: ")
+  (let ((files (seq-filter
+                (lambda (path)
+                  (equal (car (man-search--page-info path)) page))
+                (man-search--files (man-search--roots)))))
+    (if (null files)
+        (message "No man page named %s under %s"
+                 page (mapconcat #'identity (man-search--roots) ", "))
+      (let ((ids (and (file-exists-p man-search-database-directory)
+                      (xapian-ids (man-search--db))))
+            (buffer (get-buffer-create "*man-search-inspect*")))
+        (with-current-buffer buffer
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (insert (format "Page: %s\nWord: %s\n\n" page word)))
+          (dolist (path files)
+            (let* ((text (man-search--render path))
+                   (position (and text (string-match (regexp-quote word) text))))
+              (insert (format "%s\n" path))
+              (insert (format "  in index:        %s\n"
+                              (cond ((null ids) "unknown, no index built")
+                                    ((member path ids) "yes")
+                                    (t "NO"))))
+              (insert (format "  rendered:        %s\n"
+                              (if text "yes" "NO, man exited non-zero")))
+              (insert (format "  word in text:    %s\n"
+                              (cond ((null text) "n/a")
+                                    (position (format "yes, at offset %d" position))
+                                    (t "NO"))))
+              (when position
+                (insert (format "  context:         ...%s...\n"
+                                (man-search--flatten
+                                 (substring text
+                                            (max 0 (- position 30))
+                                            (min (length text) (+ position 60)))))))
+              (insert "\n")))
+          (special-mode))
+        (display-buffer buffer)))))
+
 ;;; Results buffer
 
-(defun man-search--entry-row (result)
-  "Turn RESULT into a `tabulated-list' entry."
+(defun man-search--row (result query)
+  "Turn RESULT into a `tabulated-list' entry, with a snippet for QUERY."
   (let ((data (plist-get result :data)))
     (list (plist-get result :id)
           (vector (format "%s(%s)"
                           (or (plist-get data :man-name) "")
                           (or (plist-get data :man-number) ""))
                   (or (plist-get data :man-path) "")
-                  (format "%.2f" (plist-get result :score))))))
+                  (format "%.2f" (plist-get result :score))
+                  (man-search--snippet (plist-get data :man-text)
+                                       (man-search--query-words query)
+                                       man-search-snippet-width)))))
 
 (defun man-search-render ()
   "Render `xapian-results' into the current buffer as a table."
   (setq-local tabulated-list-format
-              [("Page" 30 t)
-               ("Path" 60 t)
-               ("Score" 7 t)])
+              [("Page" 24 t)
+               ("Path" 44 t)
+               ("Score" 7 t)
+               ("Match" 60 nil)])
   (setq-local tabulated-list-entries
-              (mapcar #'man-search--entry-row xapian-results))
+              (mapcar (lambda (result)
+                        (man-search--row result (or man-search--query "")))
+                      xapian-results))
   (tabulated-list-init-header)
   (tabulated-list-print t))
 
