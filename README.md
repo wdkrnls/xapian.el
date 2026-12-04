@@ -253,3 +253,96 @@ each contributed, what `find` can see for that page, and for each file
 found whether the index holds it, whether it rendered, and whether the
 word survives the rendering.  Those are the three things that have to be
 true for a search to find it, and the report says which one is false.
+
+## Searching Info manuals
+
+`info-search.el` indexes the Info manuals on your system, in the style
+of the shell command `noinfo`.  One document is one node, holding the
+node's text, and each manual's hierarchy is flattened into the index so
+that a prefix can reach down the tree.
+
+```elisp
+(require 'info-search)
+```
+
+```
+M-x info-search-reindex
+M-x info-search RET inverse function
+```
+
+Building the index runs `info --subnodes` once per manual, which is much
+cheaper than the man page index — a few hundred manuals in well under a
+minute.  `M-x info-search-update` re-reads only the manuals whose file
+has changed.
+
+### Queries
+
+A query is ordinary Xapian syntax — `AND`, `OR`, `NOT`, `NEAR`,
+`"quoted phrases"` — plus these prefixes:
+
+```
+inverse function         a bare word searches the node's own name, title,
+                         body and menus
+body:encoding            within a node's text
+menu:                    nodes whose menu matches
+node:regexp              the Regexp Search node and everything under it
+chapter:6                chapter 6 and everything under it
+manual:emacs             one manual; also by its dir label, manual:Emacs
+language:ko              Korean manuals; lang: is an alias
+language:es AND node:    compose with anything else
+```
+
+`node:` and `chapter:` are the interesting ones.  Every node carries its
+ancestors' names and numbers as well as its own, so `node:regexp` finds
+the Regexp Search node *and* every node beneath it, and `chapter:6` finds
+chapter 6 and everything under it.  A bare word does not do this — it
+searches the node's own name, title, body and menus — so a search for
+`regexp` returns the nodes that actually mention it, while `node:regexp`
+returns the whole subtree.
+
+### Results
+
+Results land in a `tabulated-list-mode` buffer with the manual's long
+name, the node as `(target)name`, the language, the score, and a snippet
+of the matched text:
+
+```
+Manual              Node                      Lang  Score  Match
+Emacs Lisp Intro    (eintr)Regexp Search      en    8.42   ...Regexp Search...
+```
+
+The node column is a string Info accepts, so `RET` opens the node in the
+real Info reader, and the same string works in `M-: (info
+"(eintr)Regexp Search")`.  `v` shows the text the index stored instead,
+which is what was searched — the way to see why a node matched when the
+rendered page looks different, or to read a manual that Info cannot
+reach from your `INFOPATH`.
+
+### Language
+
+Every translation is indexed and the language is a field, so one index
+serves every language: a query with no `language:` sees all of them, and
+`language:ko` narrows to Korean.  Codes are lowercase two-letter, and a
+regional variant collapses onto its language, so `language:es` finds
+`guix.es_ES` as well as `guix.es`.
+
+A manual whose name carries no language suffix is filed under
+`info-search-default-language`, which defaults to `"en"`, so
+`language:en` finds the untranslated manuals.  Set it to nil if you would
+rather such manuals carry no language at all and match no `language:`
+query.  If a translated manual in your tree goes unrecognised — because
+its suffix is not in `info-search-language-codes` — add the code; a
+hyphen only counts as a language separator when its first two letters
+are a known code, so `dired-x` and `pcl-cvs` stay what they look like.
+
+### When a node doesn't turn up
+
+```
+M-x info-search-inspect RET eintr RET regexp
+```
+
+reports which roots were searched, what the dir files say about the
+manual, what language it is filed under, whether `info` can render it,
+how many nodes that produced, and the first node whose text contains the
+word.  Those are the things that have to be true for a search to find a
+node, and the report says which one is false.
